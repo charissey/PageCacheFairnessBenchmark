@@ -2,7 +2,7 @@
 """benchmark_analysis.py — summarize page-cache fairness results.
 
 Reads a results directory produced by ./benchmark and reports:
-  * Tenant A p99 / p999 read latency (from fio clat_ns.percentile)
+  * Tenant A avg / p50 / p99 / p999 read latency (from fio clat_ns)
   * IOPS / bandwidth (secondary context)
   * workingset_refault_file_delta per phase per cgroup (from memstat/)
   * dirty-page pressure (from dirty/ — [TODO-3] vmstat + file_dirty samples)
@@ -49,11 +49,17 @@ def report_latency(results_dir):
         for job in data["jobs"]:
             clat = job.get("read", {}).get("clat_ns", {})
             pct = clat.get("percentile", {})
+            avg = clat.get("mean")
+            p50 = pct.get("50.000000")
             p99 = pct.get("99.000000")
             p999 = pct.get("99.900000")
             iops = job.get("read", {}).get("iops", 0.0)
             bw = job.get("read", {}).get("bw", 0.0)  # KiB/s
             line = f"  {name} [{job.get('jobname','?')}]:"
+            if avg is not None:
+                line += f" avg={us(avg):.1f}us"
+            if p50 is not None:
+                line += f" p50={us(p50):.1f}us"
             if p99 is not None:
                 line += f" p99={us(p99):.1f}us"
             if p999 is not None:
