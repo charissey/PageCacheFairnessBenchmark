@@ -106,9 +106,9 @@ cache persists after phase 0. B ramps quiet → burst → quiet to drive evictio
 `client1_steady`: `file_size = 512M`, cached mode, rate-limited
 (`rate_iops=50000`, `iodepth=8`, `numjobs=1`).
 
-| Phase | Pattern | Role |
-|-------|---------|------|
-| 0 | sequential `read` | Warm / best-case reference (readahead-friendly) |
+| Phase | Pattern    | Role |
+|-------|------------|------|
+| 0 | `randread` | Warm / best-case reference |
 | 1 | `randread` | Contended window (measure p99 while B bursts) |
 | 2 | `randread` | Recovery after B goes quiet again |
 
@@ -120,10 +120,10 @@ Report clat **avg / p50 / p99 / p999**. Optional
 `client2_noisy`: `file_size = 32G`, sequential `read`, buffered.
 
 | Phase | `rate_iops` | `iodepth` × `numjobs` | Intent |
-|-------|-------------|------------------------|--------|
-| 0 | 1024 | 8 × 1 | Quiet — little eviction |
-| 1 | 100000 | 8 × 8 | Burst — flood cache / device (note: `rate_iops` is **per job**) |
-| 2 | 1024 | 8 × 1 | Quiet again |
+|-------|-------------|-----------------------|--------|
+| 0 | 1024        | 8 × 1                 | Quiet — little eviction |
+| 1 | 73000       | 8 × 4                 | Burst — flood cache / device (note: `rate_iops` is **per job**) |
+| 2 | 1024        | 8 × 1                 | Quiet again |
 
 Edit `[client2_noisy]` for other B behaviors:
 
@@ -273,7 +273,7 @@ Multi-phase configuration (matches checked-in defaults):
 description = Isolated victim baseline: read 512M once/phase then idle (no aggressor)
 file_size = 512M
 
-phase_0_pattern = read
+phase_0_pattern = randread
 phase_0_block_size = 4k
 phase_0_rate_iops = 50000
 phase_0_iodepth = 8
@@ -311,9 +311,9 @@ phase_0_ioengine = libaio
 
 phase_1_pattern = read
 phase_1_block_size = 4k
-phase_1_rate_iops = 100000
+phase_1_rate_iops = 73000
 phase_1_iodepth = 8
-phase_1_numjobs = 8
+phase_1_numjobs = 4
 phase_1_runtime = 60
 phase_1_ioengine = libaio
 
