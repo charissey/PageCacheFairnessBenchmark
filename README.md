@@ -47,6 +47,7 @@ PageCacheFairnessBenchmark/
 │   ├── *.json                     # Raw fio output (per client per phase)
 │   ├── iostat/                    # iostat -dx logs
 │   ├── psi/                       # Per-cgroup PSI time series (CSV)
+│   ├── psi_entries/               # bpftrace entry-count CSVs (default on)
 │   ├── dirty/                     # vmstat + per-cgroup file_dirty samples
 │   └── memstat/                   # Per-cgroup memory.stat snapshots (CSV)
 ├── setup_test_files.sh            # Optional pre-create helpers (size-tagged)
@@ -61,6 +62,8 @@ PageCacheFairnessBenchmark/
 - `gcc` with C11 support
 - `make` (build tool)
 - `iostat` / `sysstat` (I/O monitoring)
+- `bpftrace` (for default memstall/iowait entry counts; needs root + BTF.
+  Install it, or pass `--no-bpftrace` to skip)
 - Sufficient disk space for test files (**~33 GB** with current defaults:
   victim `512M` + aggressor `32G`)
 
@@ -72,7 +75,7 @@ brew install fio gcc make
 ### Install Dependencies (Ubuntu/Debian)
 ```bash
 sudo apt-get update
-sudo apt-get install fio gcc make sysstat
+sudo apt-get install fio gcc make sysstat bpftrace
 ```
 
 ### Build the Benchmark
@@ -250,9 +253,13 @@ churn between tenants.
   (× 4 KiB ≈ bytes re-read).
 - **`pgfault_delta` / `pgmajfault_delta`** — cgroup `memory.stat` fault deltas.
 - **`memory.current`** — per-cgroup residency before/after each phase.
-- **PSI (`some`, memory + io)** — per-cgroup stall time; from `psi/`.
-- **Approximate cache hit/miss** — fio logical reads vs iostat device reads in
-  the phase window (estimate only).
+- **PSI (`some`, memory + io)** — per-cgroup stall **duration**; from `psi/`.
+  Primary pressure metric.
+- **PSI entry counts (default; `--no-bpftrace` to skip)** — debug-only counts of
+  `psi_memstall_enter` and sched_switch-with-`in_iowait`, plus per-logical-read
+  ratios in `psi_entries/`. **Not** cache miss rates and **not** stall duration.
+- **Average reads/s** — fio logical `read.total_ios` / phase duration, per
+  client per phase.
 - **iostat** read/write latency & queue depth — writeback contention.
 - **IOPS / BW** — secondary throughput context.
 - `/proc/vmstat` `nr_dirty` / `nr_writeback` and per-cgroup `file_dirty` at 1s.
@@ -339,6 +346,10 @@ Results are saved under the `-o` directory (e.g. `results/cached_dual/`):
 - **Summary**: `summary.txt` — run summary
 - **iostat**: `iostat/run_<mode>.iostat` (+ `run_<mode>.start_ts`)
 - **PSI**: `psi/*.csv` — per-cgroup memory + io pressure time series
+  (`ts, wall_time, mem_some_total_us, io_some_total_us`); analysis reports
+  run-long and per-phase duration deltas
+- **PSI entries**: `psi_entries/run_<mode>.csv` — cumulative
+  memstall / iowait entry counts (default; skip with `--no-bpftrace`)
 - **dirty**: `dirty/vmstat_<mode>.csv`, `dirty/<cg>_<mode>_dirty.csv`
 - **memstat**: `memstat/<client>_<mode>.csv` — before/after each phase with
   `workingset_refault_file_delta`, `memory_current_*`, fault deltas
@@ -464,12 +475,12 @@ The harness is **implemented and runnable on Linux (cgroup v2)**.
 | `cgroup_isolated.ini` | Per-tenant cgroups (`memory.max`, `memory.min`, `io.weight`) |
 | `cgroup_shared.ini` | Shared 2G parent pool; nested tenant cgroups |
 | `check_cgroups.sh` | Pre-flight cgroup v2 validation |
-| `benchmark_analysis.py` | Summarize avg/p50/p99/p999, refaults, dirty, PSI, hit/miss |
+| `benchmark_analysis.py` | Summarize avg/p50/p99/p999, refaults, dirty, PSI, avg reads/s |
 | `results/` | Per-run output (`-o` overrides) |
 
 ### Harness
 
-- **CLI:** `--config`, `--cgroup-config`, `-o`, `-m cached|direct|both`, `--no-cgroup`, `--no-psi`, `--drop-once`, `-v`
+- **CLI:** `--config`, `--cgroup-config`, `-o`, `-m cached|direct|both`, `--no-cgroup`, `--no-psi`, `--no-bpftrace`, `--drop-once`, `-v`
 - **Modes:** `dual` (`client1_steady` + `client2_noisy`), single section name, `all`
 - **Cache:** `drop_caches()` before every cached phase by default; `--drop-once` drops only before phase 0. Cached mode also passes `--invalidate=0` so fio does not discard the warm set at job start.
 - **Test files:** `test_file_<client>_<file_size>` created lazily by the harness
@@ -487,6 +498,7 @@ The harness is **implemented and runnable on Linux (cgroup v2)**.
 
 - **iostat:** `iostat -dx 1` → `iostat/run_<mode>.iostat`
 - **PSI:** `psi/<cgroup>_<mode>.csv`
+- **PSI entries (debug):** `psi_entries/run_<mode>.csv` (+ `probe_*.bt`, `cgroup_ids_*.txt`)
 - **vmstat:** `dirty/vmstat_<mode>.csv`
 - **Per-cgroup dirty:** `dirty/<cgroup>_<mode>_dirty.csv`
 

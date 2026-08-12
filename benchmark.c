@@ -10,6 +10,11 @@
  * This file drives fio, sets up cgroups, samples pressure/dirty-page state,
  * and snapshots per-cgroup memory.stat before/after each phase.
  *
+ * Optional bpftrace debug: entry counts (psi_memstall_enter + sched_switch
+ *   in_iowait), on by default; disable with --no-bpftrace. Primary PSI metrics
+ *   remain memory.pressure / io.pressure duration deltas; entry counts are
+ *   not miss rates. Skipped cleanly if bpftrace/root/BTF are unavailable.
+ *
  * Platform: cgroups, PSI, memory.stat, and /proc/vmstat require Linux
  * (cgroup v2). macOS is build-only; the sampler/cgroup paths no-op there.
  */
@@ -99,6 +104,7 @@ static struct {
     bool        verbose;
     bool        use_cgroups;
     bool        use_psi;
+    bool        use_bpftrace;      /* debug: memstall/iowait entry counts (default on) */
     bool        drop_once;         /* drop page cache before phase 0 only, then let it persist */
 } opt = {
     .config_path        = "fairness_configs.ini",
@@ -108,6 +114,7 @@ static struct {
     .verbose            = false,
     .use_cgroups        = true,
     .use_psi            = true,
+    .use_bpftrace       = true,
     .drop_once          = false,
 };
 
@@ -658,7 +665,7 @@ static long read_psi_total(const char *cgroup_name, const char *resource) {
  *   dirty/vmstat_<mode>.csv       : ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
  *   dirty/<cg>_<mode>_dirty.csv   : ts, file_dirty, file_writeback (per cgroup;
  *                                    cgroup path slashes -> underscores in name)
- *   psi/<cg>_<mode>.csv           : ts, mem_some_total_us, io_some_total_us
+ *   psi/<cg>_<mode>.csv           : ts, wall_time, mem_some_total_us, io_some_total_us
  * Exits on SIGTERM/SIGINT.
  */
 static void run_sampler(const char *mode, char cgroup_names[][MAX_STR], int n_cg) {
@@ -689,13 +696,14 @@ static void run_sampler(const char *mode, char cgroup_names[][MAX_STR], int n_cg
         if (opt.use_psi) {
             snprintf(p, sizeof(p), "%s/%s_%s.csv", psi_dir, label, mode);
             psf[i] = fopen(p, "w");
-            if (psf[i]) fprintf(psf[i], "ts,mem_some_total_us,io_some_total_us\n");
+            if (psf[i]) fprintf(psf[i], "ts,wall_time,mem_some_total_us,io_some_total_us\n");
             else VLOG("could not open psi csv %s: %s", p, strerror(errno));
         }
     }
 
     long ts = 0;
     while (!sampler_stop) {
+        long wall = (long)time(NULL);
         long nd = read_vmstat_field("nr_dirty");
         long nw = read_vmstat_field("nr_writeback");
         long pi = read_vmstat_field("pgpgin");
@@ -712,7 +720,7 @@ static void run_sampler(const char *mode, char cgroup_names[][MAX_STR], int n_cg
             if (psf[i]) {
                 long mem = read_psi_total(cgroup_names[i], "memory");
                 long io  = read_psi_total(cgroup_names[i], "io");
-                fprintf(psf[i], "%ld,%ld,%ld\n", ts, mem, io);
+                fprintf(psf[i], "%ld,%ld,%ld,%ld\n", ts, wall, mem, io);
                 fflush(psf[i]);
             }
         }
@@ -774,6 +782,182 @@ static pid_t start_iostat(const char *mode) {
 static void stop_iostat(pid_t pid) {
     if (pid <= 0) return;
     kill(pid, SIGTERM);
+    waitpid(pid, NULL, 0);
+}
+
+/* ------------------------------------------------------------------ *
+ * Optional bpftrace debug: memstall / iowait entry counts per cgroup
+ *
+ * Counts stall-*entry* events (not duration, not cache misses). Primary
+ * PSI metrics remain memory.pressure / io.pressure some-total deltas.
+ * On by default; disable with --no-bpftrace. Skipped if bpftrace missing,
+ * not root, or no cgroups. Requires kernel symbols for psi_memstall_enter
+ * and BTF for task_struct->in_iowait.
+ * ------------------------------------------------------------------ */
+
+/* cgroup v2 id ≈ directory inode; matches bpftrace's `cgroup` builtin. */
+static long read_cgroup_id(const char *cgroup_name) {
+    char p[MAX_CMD];
+    struct stat st;
+    snprintf(p, sizeof(p), "%s/%s", CGROUP_ROOT, cgroup_name);
+    if (stat(p, &st) != 0) return -1;
+    return (long)st.st_ino;
+}
+
+static bool bpftrace_on_path(void) {
+    return system("command -v bpftrace >/dev/null 2>&1") == 0;
+}
+
+/*
+ * Write psi_entries/probe_<mode>.bt and start bpftrace, appending CSV rows:
+ *   ts,client,memstall_entries,iowait_entries
+ * Counters are cumulative from bpftrace start (no per-second clear) so
+ * analysis can take before/after deltas using memstat phase wall_times.
+ */
+static pid_t start_bpftrace(const char *mode,
+                            char client_names[][MAX_STR],
+                            char cgroup_names[][MAX_STR],
+                            int n) {
+    if (!opt.use_bpftrace) return -1;
+    if (!is_linux()) { VLOG("bpftrace skipped (not Linux)"); return -1; }
+    if (n <= 0) {
+        INFO("warning: bpftrace needs cgroups; skipping entry-count tracing");
+        return -1;
+    }
+    if (geteuid() != 0) {
+        INFO("warning: bpftrace requires root; skipping entry-count tracing");
+        return -1;
+    }
+    if (!bpftrace_on_path()) {
+        INFO("warning: bpftrace not found on PATH; skipping entry-count tracing");
+        return -1;
+    }
+
+    long ids[MAX_CGROUPS];
+    for (int i = 0; i < n; i++) {
+        ids[i] = read_cgroup_id(cgroup_names[i]);
+        if (ids[i] < 0) {
+            INFO("warning: cannot stat cgroup %s for bpftrace; skipping", cgroup_names[i]);
+            return -1;
+        }
+        VLOG("bpftrace cgroup %s (%s) id=%ld", client_names[i], cgroup_names[i], ids[i]);
+    }
+
+    char dir[MAX_CMD], script[MAX_CMD], csv[MAX_CMD], idmap[MAX_CMD], errpath[MAX_CMD];
+    ensure_subdir(opt.output_dir, "psi_entries", dir, sizeof(dir));
+    snprintf(script, sizeof(script), "%s/probe_%s.bt", dir, mode);
+    snprintf(csv, sizeof(csv), "%s/run_%s.csv", dir, mode);
+    snprintf(idmap, sizeof(idmap), "%s/cgroup_ids_%s.txt", dir, mode);
+    snprintf(errpath, sizeof(errpath), "%s/run_%s.err", dir, mode);
+
+    FILE *idf = fopen(idmap, "w");
+    if (idf) {
+        for (int i = 0; i < n; i++)
+            fprintf(idf, "%s %s %ld\n", client_names[i], cgroup_names[i], ids[i]);
+        fclose(idf);
+    }
+
+    FILE *bf = fopen(script, "w");
+    if (!bf) {
+        INFO("warning: cannot write bpftrace script %s: %s", script, strerror(errno));
+        return -1;
+    }
+    fprintf(bf, "/* auto-generated by benchmark --bpftrace; debug entry counts only */\n");
+    for (int i = 0; i < n; i++) {
+        // Every time a memstall event occurs, increment the memstall counter for this cgroup
+        fprintf(bf,
+                "kprobe:psi_memstall_enter\n"
+                "/cgroup == %ld/\n"
+                "{\n"
+                "  @memstall%d += 1;\n"
+                "}\n\n",
+                ids[i], i);
+    }
+    // Every time a task enters iowait, increment the iowait counter for the corresponding cgroup
+    fprintf(bf, "tracepoint:sched:sched_switch\n{\n");
+    fprintf(bf, "  $t = (struct task_struct *)curtask;\n");
+    fprintf(bf, "  if ($t->in_iowait == 1) {\n");
+    for (int i = 0; i < n; i++) {
+        fprintf(bf,
+                "    if (cgroup == %ld) { @iowait%d += 1; }\n",
+                ids[i], i);
+    }
+    fprintf(bf, "  }\n}\n\n");
+    // Every second, print the timestamp, client name, and cumulative memstall and iowait counts for each cgroup
+    fprintf(bf, "interval:s:1\n{\n");
+    for (int i = 0; i < n; i++) {
+        /* wall-clock epoch for alignment with memstat phase wall_time */
+        fprintf(bf, "  time(\"%%s,\");\n");
+        fprintf(bf,
+                "  printf(\"%s,%%lld,%%lld\\n\", @memstall%d, @iowait%d);\n",
+                client_names[i], i, i);
+    }
+    fprintf(bf, "}\n");
+    fclose(bf);
+
+    FILE *cf = fopen(csv, "w");
+    if (!cf) {
+        INFO("warning: cannot write %s: %s", csv, strerror(errno));
+        return -1;
+    }
+    fprintf(cf, "ts,client,memstall_entries,iowait_entries\n");
+    fclose(cf);
+
+    /* bpftrace script example:
+     * auto-generated by benchmark --bpftrace; debug entry counts only
+     * kprobe:psi_memstall_enter
+     * /cgroup == cgroup_id_1/
+     * {
+     *   @memstall0 += 1;
+     * }
+     *
+     * kprobe:psi_memstall_enter
+     * /cgroup == cgroup_id_2/
+     * {
+     *   @memstall1 += 1;
+     * }
+     *
+     * tracepoint:sched:sched_switch
+     * {
+     *   $t = (struct task_struct *)curtask;
+     *   if ($t->in_iowait == 1) {
+     *     if (cgroup == cgroup_id_1) { @iowait0 += 1; }
+     *     if (cgroup == cgroup_id_2) { @iowait1 += 1; }
+     *   }
+     * }
+     *
+     * interval:s:1
+     * {
+     *   time("%s,");
+     *   printf("client1_steady,%lld,%lld\n", @memstall0, @iowait0);
+     *   time("%s,");
+     *   printf("client2_noisy,%lld,%lld\n", @memstall1, @iowait1);
+     * }
+     */
+    char cmd[MAX_CMD];
+    snprintf(cmd, sizeof(cmd),
+             "exec bpftrace '%s' >> '%s' 2>'%s'", script, csv, errpath);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* child: execute the bpftrace command */
+        // runs bpftrace results/.../psi_entries/probe_<mode>.bt >> run_<mode>.csv 2> run_<mode>.err
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) {
+        INFO("warning: fork bpftrace: %s", strerror(errno));
+        return -1;
+    }
+    /* brief settle so the first interval sample isn't empty of attachment */
+    sleep(1);
+    INFO("bpftrace debug tracing -> %s (probe %s)", csv, script);
+    return pid;
+}
+
+static void stop_bpftrace(pid_t pid) {
+    if (pid <= 0) return;
+    kill(pid, SIGINT);
     waitpid(pid, NULL, 0);
 }
 
@@ -941,13 +1125,17 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     const char *mode_str = cached ? "cached" : "direct";
     INFO("=== Running %d client(s) in %s mode ===", n_clients, mode_str);
 
-    /* collect cgroup names for the sampler */
+    /* collect cgroup names (+ client labels) for the sampler / bpftrace */
     char cg_names[MAX_CGROUPS][MAX_STR];
+    char bt_clients[MAX_CGROUPS][MAX_STR];
     int n_cg = 0;
     if (opt.use_cgroups && cgset) {
         for (int i = 0; i < n_clients && n_cg < MAX_CGROUPS; i++) {
             const CgroupConfig *g = cgroup_for_client(cgset, client_names[i]);
-            if (g) snprintf(cg_names[n_cg++], MAX_STR, "%s", g->cgroup_name);
+            if (!g) continue;
+            snprintf(cg_names[n_cg], MAX_STR, "%s", g->cgroup_name);
+            snprintf(bt_clients[n_cg], MAX_STR, "%s", client_names[i]);
+            n_cg++;
         }
     }
 
@@ -966,6 +1154,7 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
 
     pid_t sampler = start_sampler(mode_str, cg_names, n_cg);
     pid_t iostat  = start_iostat(mode_str);
+    pid_t bpftrace_pid = start_bpftrace(mode_str, bt_clients, cg_names, n_cg);
 
     /* run-start absolute refault per client; cgroups were just recreated so this
      * is ~0. Used to report cumulative "total refaults per phase" (not just the
@@ -1032,6 +1221,7 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
 
     stop_iostat(iostat);
     stop_sampler(sampler);
+    stop_bpftrace(bpftrace_pid);
 
     /* append a one-line-per-client run summary */
     char sumpath[MAX_CMD];
@@ -1040,8 +1230,9 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     if (sf) {
         fprintf(sf, "[%s mode] clients:", mode_str);
         for (int i = 0; i < n_clients; i++) fprintf(sf, " %s", client_names[i]);
-        fprintf(sf, "  phases=%d  cgroups=%s  psi=%s\n",
-                max_phases, opt.use_cgroups ? "on" : "off", opt.use_psi ? "on" : "off");
+        fprintf(sf, "  phases=%d  cgroups=%s  psi=%s  bpftrace=%s\n",
+                max_phases, opt.use_cgroups ? "on" : "off", opt.use_psi ? "on" : "off",
+                bpftrace_pid > 0 ? "on" : "off");
         fclose(sf);
     }
     INFO("=== %s mode complete ===", mode_str);
@@ -1071,6 +1262,10 @@ static void usage(const char *argv0) {
 "      --cgroup-config PATH  cgroup layout ini (enables cgroup setup)\n"
 "      --no-cgroup          Disable cgroup setup (shared page-cache pool)\n"
 "      --no-psi             Disable PSI (memory/io.pressure) sampling\n"
+"      --no-bpftrace        Disable bpftrace memstall/iowait entry counts\n"
+"                           (on by default; skipped if bpftrace/root/BTF missing).\n"
+"      --bpftrace           Keep entry-count tracing on (default; accepted for\n"
+"                           compatibility). Not a cache-miss metric.\n"
 "      --drop-once          Cached mode: drop_caches before phase 0 only; cache\n"
 "                           persists across later phases (default: drop every phase)\n"
 "  -m, --mode MODE          cached | direct | both (default: both)\n"
@@ -1083,7 +1278,9 @@ static void usage(const char *argv0) {
 "    dirty writeback and Mechanism 2 vanishes.\n"
 "  * --drop-once is for multi-phase eviction stories: A's hot set is warmed\n"
 "    once, then B's reads accumulate phase over phase and evict A from cache.\n"
-"  * cgroups / PSI / memory.stat / /proc/vmstat require Linux (cgroup v2).\n",
+"  * cgroups / PSI / memory.stat / /proc/vmstat require Linux (cgroup v2).\n"
+"  * bpftrace entry counts are on by default; use --no-bpftrace to skip.\n"
+"    The benchmark still runs if bpftrace is not installed.\n",
         argv0);
 }
 
@@ -1096,6 +1293,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) opt.verbose = true;
         else if (!strcmp(a, "--no-cgroup")) opt.use_cgroups = false;
         else if (!strcmp(a, "--no-psi")) opt.use_psi = false;
+        else if (!strcmp(a, "--no-bpftrace")) opt.use_bpftrace = false;
+        else if (!strcmp(a, "--bpftrace")) opt.use_bpftrace = true;
         else if (!strcmp(a, "--drop-once")) opt.drop_once = true;
         else if ((!strcmp(a, "-c") || !strcmp(a, "--config")) && i + 1 < argc) opt.config_path = argv[++i];
         else if (!strcmp(a, "--cgroup-config") && i + 1 < argc) opt.cgroup_config_path = argv[++i];

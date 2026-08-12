@@ -9,8 +9,10 @@ It accompanies the research spec and implementation plan in `README.md`. Where t
 > **Platform:** the interference experiments require **Linux with cgroup v2**.
 > Everything cgroup/PSI/`memory.stat`/`/proc/vmstat`/`iostat`-related is
 > Linux-only; on macOS the binary builds and the fio command construction works,
-> but the sampler, cgroup setup, and iostat logging all no-op. Use macOS only to
-> iterate on the code.
+> but the sampler, cgroup setup, and iostat logging all no-op. Optional
+> bpftrace entry-count tracing is on by default (needs bpftrace + root +
+> BTF/symbols) and is skipped when unavailable; use `--no-bpftrace` to disable.
+> Use macOS only to iterate on the code.
 
 ---
 
@@ -88,6 +90,8 @@ top-to-bottom:
      → `dirty/<cg>_<mode>_dirty.csv`
    - per-cgroup PSI: `memory.pressure` + `io.pressure` `some` totals
      → `psi/<cg>_<mode>.csv`
+   - bpftrace (default): cumulative memstall / iowait entry counts
+     → `psi_entries/run_<mode>.csv`
 6. **iostat logger** — `start_iostat()` forks `iostat -dx 1` into
    `iostat/run_<mode>.iostat`.
 7. **fio command builder** — `build_fio_cmd()` turns a `PhaseConfig` into an
@@ -99,7 +103,7 @@ top-to-bottom:
    real writes (not `--create_only`). `drop_caches()` flushes the page cache
    before each cached-mode phase.
 9. **Run orchestration** — `run_clients()` pre-creates files, starts the
-   sampler + iostat, then for each phase: drops caches, takes a "before"
+   sampler + iostat (+ bpftrace unless `--no-bpftrace`), then for each phase: drops caches, takes a "before"
    memstat snapshot, forks all clients' fio for that phase concurrently
    (each joining its cgroup via `cgroup.procs`), waits, takes an "after"
    snapshot (computing the refault delta), and finally writes a line to
@@ -134,7 +138,10 @@ benchmark_results/
 ├── <client>_<mode>_p<phase>.json   # raw fio JSON+ (has clat_ns.percentile.99)
 ├── summary.txt                     # one line per (mode, client-set) run
 ├── iostat/run_<mode>.iostat        # iostat -dx 1 device stats
-├── psi/<cg>_<mode>.csv             # ts, mem_some_total_us, io_some_total_us
+├── psi/<cg>_<mode>.csv             # ts, wall_time, mem_some_total_us, io_some_total_us
+├── psi_entries/run_<mode>.csv      # bpftrace entry counts (default)
+├── psi_entries/probe_<mode>.bt     # generated bpftrace script
+├── psi_entries/cgroup_ids_<mode>.txt
 ├── memstat/<client>_<mode>.csv     # phase, when, workingset_refault_file, delta
 └── dirty/
     ├── vmstat_<mode>.csv           # ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
@@ -146,6 +153,7 @@ benchmark_results/
 | **p99 / p999 read latency (µs)** | The objective. Lower & flatter under interference = better isolation. | fio `clat_ns.percentile` |
 | **`workingset_refault_file_delta`** | Pages a tenant evicted and had to re-fault per phase (× 4 KiB ≈ bytes re-read). Direct eviction-churn measure. | `memstat/` |
 | **PSI `some` stall (memory, io)** | Per-cgroup time stalled on memory / io. | `psi/` |
+| **PSI entry counts (debug)** | memstall / iowait entries per logical read (not misses). | `psi_entries/` |
 | **`nr_dirty` / `nr_writeback`, `file_dirty`** | Dirty-page accumulation & writeback — Mechanism 2's fingerprint. | `dirty/` |
 | **iostat r/w latency & queue depth** | Surfaces writeback contention at the device. | `iostat/` |
 | **IOPS / BW** | Secondary throughput context, not the objective. | fio JSON |
@@ -317,6 +325,7 @@ read vs write B; plot B intensity (X) vs A p99 (Y).
       --cgroup-config PATH  cgroup layout ini (enables cgroup setup)
       --no-cgroup          Disable cgroup setup (shared page-cache pool)
       --no-psi             Disable PSI sampling
+      --no-bpftrace        Disable bpftrace memstall/iowait entry counts
   -m, --mode MODE          cached | direct | both  (default: both)
   -o, --output DIR         Results dir             (default: benchmark_results)
   -v, --verbose            Verbose logging (prints each fio command)
@@ -374,8 +383,8 @@ for Mechanism 1 (`read` / `randread`) vs Mechanism 2 (`randwrite`).
   Bigger delta = more eviction churn inflicted.
 - **DIRTY-PAGE PRESSURE** — peak `nr_dirty`/`nr_writeback`/`pgpgin`/
   `pgscan_kswapd` and per-cgroup `file_dirty` — Mechanism 2's fingerprint.
-- **PSI PRESSURE** — memory/io `some` stall accrued over the run (last − first
-  total), in ms.
+- **PSI** — one table: memory/io `some` stall **duration** (ms) plus bpftrace
+  memstall / I/O-wait **entry** counts and total reads, per phase. Not miss rates.
 
 **What the thesis predicts you'll see:**
 1. `client1_steady` alone → flat p99, ~100% cache hit.
@@ -395,6 +404,7 @@ for Mechanism 1 (`read` / `randread`) vs Mechanism 2 (`randwrite`).
 | `warning: open .../memory.max: ...` | Run under `sudo`; ensure cgroup v2 (`stat -fc %T /sys/fs/cgroup` = `cgroup2fs`). |
 | cgroup knobs don't stick / files missing | Parent's `cgroup.subtree_control` lacks the controller. The harness writes `+memory +io`, but a restrictive systemd delegation can still block it; run `sudo ./check_cgroups.sh` first, or run inside a delegated scope (`systemd-run --user -p Delegate=yes ...`) or as root. |
 | Empty `psi/` dir | PSI disabled in kernel, or you passed `--no-psi`. Check `cat /proc/pressure/memory`. |
+| Empty `psi_entries/` | Passed `--no-bpftrace`, or bpftrace/root/BTF unavailable. Check `psi_entries/*.err`. |
 | Empty `iostat/` | `sysstat` not installed (`apt-get install sysstat`). |
 | `drop_caches` warning | Needs root; run with `sudo`. |
 | p99 looks like saturation, not SLO | The victim must be rate-limited (`rate_iops`); an unlimited victim measures throughput, not an SLO tail. |

@@ -8,8 +8,9 @@ Reads a results directory produced by ./benchmark and reports:
   * dirty-page pressure (from dirty/ — [TODO-3] vmstat + file_dirty samples)
   * per-cgroup memory.current per phase (from memstat/), plus cgroup
     memory.stat page-fault deltas (pgfault_delta / pgmajfault_delta)
-  * approximate cache hit/miss per phase (fio logical reads vs. iostat device
-    reads observed during the phase window)
+  * average fio read IOPS (reads/s) per phase per client
+  * PSI some-total stall duration + optional bpftrace entry counts
+    per phase (one table; not miss rates)
 
 Usage: ./benchmark_analysis.py <results_dir>
 """
@@ -124,38 +125,231 @@ def report_dirty(results_dir):
         print(f"  {name}: {summary}")
 
 
-def report_psi(results_dir):
-    """PSI 'some' stall accrued over the run = last total - first total (us)."""
-    print("\n## \U0001f6a6 PSI PRESSURE (memory + io 'some' stall over run)")
-    print("=" * 50)
-    psi_dir = os.path.join(results_dir, "psi")
-    files = sorted(glob(os.path.join(psi_dir, "*.csv")))
-    if not files:
-        print("  (no psi csv found — Linux only)")
-        return
-    for path in files:
-        name = os.path.basename(path).replace(".csv", "")
-        rows = []
-        with open(path) as f:
-            for row in csv.DictReader(f):
-                rows.append(row)
-        if not rows:
-            print(f"  {name}: (empty)")
+def _as_nonneg_int(row, key):
+    try:
+        v = int(row.get(key, "-1"))
+    except (TypeError, ValueError):
+        return None
+    return v if v >= 0 else None
+
+
+def _psi_samples(rows):
+    """[(wall_time, mem_us, io_us), ...] from a psi csv.
+
+    Prefers the wall_time column written by current benchmark.c. Older CSVs
+    only have relative ts (0,1,2,…) — those cannot be phase-aligned.
+    """
+    samples = []
+    for row in rows:
+        wall = _as_nonneg_int(row, "wall_time")
+        if wall is None:
             continue
+        mem = _as_nonneg_int(row, "mem_some_total_us")
+        io = _as_nonneg_int(row, "io_some_total_us")
+        samples.append((wall, mem if mem is not None else -1, io if io is not None else -1))
+    samples.sort()
+    return samples
 
-        def accrued(col):
-            vals = [int(r[col]) for r in rows
-                    if r.get(col, "-1").lstrip("-").isdigit() and int(r[col]) >= 0]
-            return (vals[-1] - vals[0]) if len(vals) >= 2 else -1
 
-        mem = accrued("mem_some_total_us")
-        io = accrued("io_some_total_us")
-        parts = []
-        if mem >= 0:
-            parts.append(f"memory={mem/1000:.1f}ms")
-        if io >= 0:
-            parts.append(f"io={io/1000:.1f}ms")
-        print(f"  {name}: {'  '.join(parts) if parts else '(no data)'}")
+def _psi_value_at(samples, t, which):
+    """Cumulative PSI total at last sample with wall_time <= t. which: 1=mem, 2=io."""
+    best = None
+    for s in samples:
+        if s[0] <= t:
+            best = s
+        else:
+            break
+    if best is None:
+        return None
+    v = best[which]
+    return v if v >= 0 else None
+
+
+def _psi_phase_delta(samples, before_ts, after_ts, which):
+    if not samples:
+        return None
+    v0 = _psi_value_at(samples, before_ts, which)
+    v1 = _psi_value_at(samples, after_ts, which)
+    if v0 is None:
+        v0 = 0
+    if v1 is None:
+        return None
+    return max(0, v1 - v0)
+
+
+def _memstat_for_psi(results_dir, psi_name):
+    """Map psi/<cgroup_label>_<mode>.csv to memstat/<client>_<mode>.csv.
+
+    Shared-layout PSI files are named clients_client1_steady_cached; memstat
+    uses the client section name client1_steady_cached.
+    """
+    memstat_dir = os.path.join(results_dir, "memstat")
+    exact = os.path.join(memstat_dir, psi_name + ".csv")
+    if os.path.exists(exact):
+        return exact
+    for mpath in sorted(glob(os.path.join(memstat_dir, "*.csv"))):
+        mname = os.path.basename(mpath).replace(".csv", "")
+        if psi_name.endswith(mname) or mname.endswith(psi_name):
+            return mpath
+    return None
+
+
+def _fmt_psi_ms(us):
+    return f"{us / 1000.0:.1f}ms" if us is not None and us >= 0 else "n/a"
+
+
+def _fmt_count(v):
+    return f"{v:,}" if v is not None and v >= 0 else "n/a"
+
+
+def _split_client_mode(stem):
+    if stem.endswith("_cached"):
+        return stem[:-7], "cached"
+    if stem.endswith("_direct"):
+        return stem[:-7], "direct"
+    return stem, ""
+
+
+def _load_psi_duration_by_stem(results_dir):
+    """Map memstat stem (client_mode) → PSI duration samples."""
+    out = {}
+    for path in sorted(glob(os.path.join(results_dir, "psi", "*.csv"))):
+        name = os.path.basename(path).replace(".csv", "")
+        with open(path) as f:
+            rows = list(csv.DictReader(f))
+        samples = _psi_samples(rows)
+        mpath = _memstat_for_psi(results_dir, name)
+        key = os.path.basename(mpath).replace(".csv", "") if mpath else name
+        out[key] = samples
+    return out
+
+
+def _load_psi_entry_samples(csv_path):
+    """Parse psi_entries/run_<mode>.csv → {client: [(ts, memstall, iowait), ...]}."""
+    by_client = {}
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            try:
+                ts = int(row["ts"])
+                client = row["client"]
+                mem = int(row["memstall_entries"])
+                io = int(row["iowait_entries"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            by_client.setdefault(client, []).append((ts, mem, io))
+    for client in by_client:
+        by_client[client].sort()
+    return by_client
+
+
+def _load_all_psi_entries(results_dir):
+    """{(client, mode): [(ts, memstall, iowait), ...]} from psi_entries/run_*.csv."""
+    out = {}
+    for csv_path in sorted(glob(os.path.join(results_dir, "psi_entries", "run_*.csv"))):
+        mode = os.path.basename(csv_path).replace("run_", "").replace(".csv", "")
+        for client, samples in _load_psi_entry_samples(csv_path).items():
+            out[(client, mode)] = samples
+    return out
+
+
+def _counter_at(samples, t, which):
+    """Cumulative counter at sample nearest to wall time t (last sample <= t).
+
+    which: 1 = memstall, 2 = iowait. Returns None if no sample at or before t.
+    """
+    best = None
+    for s in samples:
+        if s[0] <= t:
+            best = s
+        else:
+            break
+    if best is None:
+        return None
+    return best[which]
+
+
+def _phase_entry_delta(samples, before_ts, after_ts, which):
+    """Delta of cumulative entry counter over [before_ts, after_ts]."""
+    if not samples:
+        return None
+    v0 = _counter_at(samples, before_ts, which)
+    v1 = _counter_at(samples, after_ts, which)
+    # If phase starts before first sample, treat baseline as 0
+    if v0 is None:
+        v0 = 0
+    if v1 is None:
+        return None
+    return max(0, v1 - v0)
+
+
+def _fio_logical_reads(results_dir, client, mode, phase):
+    """Get the total number of logical reads for a client and mode and phase."""
+    data = load_json(os.path.join(results_dir, f"{client}_{mode}_p{phase}.json"))
+    if not data or "jobs" not in data:
+        return 0
+    total = 0
+    for job in data["jobs"]:
+        total += job.get("read", {}).get("total_ios", 0)
+        total += job.get("write", {}).get("total_ios", 0)
+    return total
+
+
+def report_psi(results_dir):
+    """One table: PSI some-total stall *duration* + optional bpftrace entry counts.
+
+    memory / io     = memory.pressure / io.pressure some-total delta (ms)
+    Memstall        = psi_memstall_enter hits (debug; not miss rate)
+    I/O-wait        = sched_switch with in_iowait (debug; not miss rate)
+    """
+    print("\n## \U0001f6a6 PSI METRICS (duration + entry counts)")
+    print("=" * 50)
+    print("  memory / io: cgroup memory.pressure / io.pressure some-total delta.")
+    print("  Memstall: kprobe on psi_memstall_enter (per cgroup).")
+    print("  I/O-wait: sched_switch where outgoing task had in_iowait.")
+    print("  Entry counts are debug signals only — not stall duration or misses.")
+
+    memstat_files = sorted(glob(os.path.join(results_dir, "memstat", "*.csv")))
+    if not memstat_files:
+        print("  (no memstat csv — cannot bucket PSI into phases)")
+        return
+
+    duration_by_stem = _load_psi_duration_by_stem(results_dir)
+    entries_by_client = _load_all_psi_entries(results_dir)
+
+    print()
+    hdr = (f"  {'Client':<22} {'Ph':>3} {'memory':>10} {'io':>10} "
+           f"{'Memstall':>10} {'I/O-wait':>10} {'Total Reads':>12}")
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+
+    any_row = False
+    for mpath in memstat_files:
+        stem = os.path.basename(mpath).replace(".csv", "")
+        client, mode = _split_client_mode(stem)
+        windows = _phase_windows(mpath)
+        if not windows:
+            continue
+        dur = duration_by_stem.get(stem, [])
+        ent = entries_by_client.get((client, mode), [])
+        for ph in sorted(windows):
+            before_ts, after_ts = windows[ph]
+            mem_d = _psi_phase_delta(dur, before_ts, after_ts, 1) if dur else None
+            io_d = _psi_phase_delta(dur, before_ts, after_ts, 2) if dur else None
+            mem_e = _phase_entry_delta(ent, before_ts, after_ts, 1) if ent else None
+            iow_e = _phase_entry_delta(ent, before_ts, after_ts, 2) if ent else None
+            logical = _fio_logical_reads(results_dir, client, mode, ph)
+            reads = f"{logical:,}" if logical > 0 else "n/a"
+            print(f"  {stem:<22} {ph:>3} {_fmt_psi_ms(mem_d):>10} {_fmt_psi_ms(io_d):>10} "
+                  f"{_fmt_count(mem_e):>10} {_fmt_count(iow_e):>10} {reads:>12}")
+            any_row = True
+
+    if not any_row:
+        print("  (no phase-aligned rows — check memstat wall_time vs psi / psi_entries ts)")
+    else:
+        print()
+        print("  memory/io measure stall *duration*. Memstall/I/O-wait count how often")
+        print("  stall-accounting regions were entered (bpftrace). Neither is a cache")
+        print("  miss rate. Primary PSI metric is the duration columns.")
 
 
 def report_memory(results_dir):
@@ -216,105 +410,75 @@ def _phase_windows(memstat_path):
             if "before" in d and "after" in d}
 
 
-def _parse_iostat_samples(iostat_path, start_ts):
-    """Return [(wall_time, total_r_per_s)] for each periodic 1s report block.
+def report_read_rate(results_dir):
+    """Average fio read IOPS (reads/s) per client per phase.
 
-    `iostat -dx 1` (no -t) prints a "since boot" report first, then one
-    report per second after that with no per-sample timestamp. We attribute
-    report index i (i>=1, i==0 is the since-boot report) to
-    wall_time = start_ts + i — an approximation, but good enough to bucket
-    ~1s samples into a ~60s phase window.
+    Uses read.total_ios / phase wall-clock duration from memstat before/after
+    timestamps. Falls back to fio's reported read.iops when duration is unknown.
     """
-    if not os.path.exists(iostat_path):
-        return []
-    with open(iostat_path) as f:
-        content = f.read()
-    samples = []
-    for block_idx, block in enumerate(content.split("\n\n")):
-        lines = [l for l in block.splitlines() if l.strip()]
-        header_idx = next((i for i, l in enumerate(lines)
-                            if l.strip().startswith("Device")), None)
-        if header_idx is None:
-            continue
-        cols = lines[header_idx].split()
-        if "r/s" not in cols:
-            continue
-        r_idx = cols.index("r/s")
-        total_r = 0.0
-        for line in lines[header_idx + 1:]:
-            fields = line.split()
-            if len(fields) <= r_idx:
-                continue
-            dev = fields[0]
-            if dev.startswith(("loop", "ram", "dm-")):
-                continue
-            try:
-                total_r += float(fields[r_idx])
-            except ValueError:
-                continue
-        if block_idx > 0:
-            samples.append((start_ts + block_idx, total_r))
-    return samples
-
-
-def report_cache_hit_miss(results_dir):
-    """Approximate cache hit/miss: fio logical reads vs. iostat device reads
-    observed in the phase's wall-clock window (see [[_parse_iostat_samples]])."""
-    print("\n## \U0001f3af CACHE HIT / MISS (fio logical reads vs. device reads)")
+    print("\n## \U0001f4ca AVG READS / SEC (fio logical reads per phase)")
     print("=" * 50)
-    print("  Approximate: miss ≈ device reads seen in iostat during the phase")
-    print("  window; hit = fio's logical reads minus that. iostat samples are")
-    print("  bucketed by report index, not exact timestamp — treat as an")
-    print("  estimate, not an exact count.")
+    print("  avg_reads/s = fio read.total_ios / phase duration (memstat wall_time).")
 
     memstat_dir = os.path.join(results_dir, "memstat")
-    iostat_dir = os.path.join(results_dir, "iostat")
     memstat_files = sorted(glob(os.path.join(memstat_dir, "*.csv")))
     if not memstat_files:
-        print("  (no memstat csv found — needs --cgroup-config)")
+        print("  (no memstat csv found — needs --cgroup-config for phase windows)")
+        # Still try fio JSONs alone with fio-reported iops
+        files = sorted(glob(os.path.join(results_dir, "*_p*.json")))
+        if not files:
+            return
+        for path in files:
+            data = load_json(path)
+            if not data or "jobs" not in data:
+                continue
+            name = os.path.basename(path).replace(".json", "")
+            for job in data["jobs"]:
+                iops = job.get("read", {}).get("iops")
+                total = job.get("read", {}).get("total_ios", 0)
+                if iops is None and total <= 0:
+                    continue
+                line = f"  {name}:"
+                if iops is not None:
+                    line += f" avg_reads/s={iops:.1f}"
+                if total:
+                    line += f"  total_reads={total:,}"
+                print(line)
         return
 
     for mpath in memstat_files:
         client_mode = os.path.basename(mpath).replace(".csv", "")
-        client, _, mode = client_mode.rpartition("_")
-        if not client:
+        client, mode = _split_client_mode(client_mode)
+        if not mode:
             continue
         windows = _phase_windows(mpath)
         if not windows:
             continue
 
-        iostat_path = os.path.join(iostat_dir, f"run_{mode}.iostat")
-        ts_path = os.path.join(iostat_dir, f"run_{mode}.start_ts")
-        if not (os.path.exists(iostat_path) and os.path.exists(ts_path)):
-            print(f"\n**{client_mode}:** (no iostat data)")
-            continue
-        with open(ts_path) as f:
-            start_ts = int(f.read().strip())
-        # 1-second block device reports from iostat -dx 1
-        samples = _parse_iostat_samples(iostat_path, start_ts)
-
         print(f"\n**{client_mode}:**")
         for ph in sorted(windows):
             before_ts, after_ts = windows[ph]
-            device_reads = sum(r for (wt, r) in samples
-                                if before_ts <= wt <= after_ts + 1)
+            duration = max(0, after_ts - before_ts)
 
             data = load_json(os.path.join(results_dir, f"{client}_{mode}_p{ph}.json"))
             total_ios = 0
+            fio_iops = 0.0
             if data and "jobs" in data:
                 for job in data["jobs"]:
                     total_ios += job.get("read", {}).get("total_ios", 0)
+                    fio_iops += float(job.get("read", {}).get("iops") or 0.0)
 
-            if total_ios <= 0:
+            if total_ios <= 0 and fio_iops <= 0:
                 print(f"  phase {ph}: (no fio read ios recorded)")
                 continue
-            # miss = device reads seen in iostat during the phase window
-            misses = min(device_reads, total_ios)
-            hits = max(0, total_ios - misses)
-            hit_rate = 100.0 * hits / total_ios
-            print(f"  phase {ph}: logical_reads={total_ios:,}  "
-                  f"hit={hits:,.0f} ({hit_rate:.2f}%)  "
-                  f"miss≈{misses:,.0f} ({100 - hit_rate:.2f}%)")
+
+            if duration > 0 and total_ios > 0:
+                avg = total_ios / duration
+                print(f"  phase {ph}: avg_reads/s={avg:,.1f}  "
+                      f"total_reads={total_ios:,}  duration={duration}s")
+            else:
+                print(f"  phase {ph}: avg_reads/s={fio_iops:,.1f}  "
+                      f"total_reads={total_ios:,}  (fio iops; no phase duration)")
 
 
 def main():
@@ -330,7 +494,7 @@ def main():
     report_latency(results_dir)
     report_refaults(results_dir)
     report_memory(results_dir)
-    report_cache_hit_miss(results_dir)
+    report_read_rate(results_dir)
     report_dirty(results_dir)
     report_psi(results_dir)
     print()
