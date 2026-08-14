@@ -8,7 +8,8 @@ Reads a results directory produced by ./benchmark and reports:
   * dirty-page pressure (from dirty/ — [TODO-3] vmstat + file_dirty samples)
   * per-cgroup memory.current per phase (from memstat/), plus cgroup
     memory.stat page-fault deltas (pgfault_delta / pgmajfault_delta)
-  * average fio read IOPS (reads/s) per phase per client
+  * per-cgroup memory (memory.stat file) + IO (io.stat rios) utilization
+    per phase
   * PSI some-total stall duration + optional bpftrace entry counts
     per phase (one table; not miss rates)
 
@@ -410,75 +411,113 @@ def _phase_windows(memstat_path):
             if "before" in d and "after" in d}
 
 
-def report_read_rate(results_dir):
-    """Average fio read IOPS (reads/s) per client per phase.
+def _fmt_mib(nbytes):
+    if nbytes is None:
+        return "n/a"
+    return f"{nbytes / (1024 * 1024):,.1f}"
 
-    Uses read.total_ios / phase wall-clock duration from memstat before/after
-    timestamps. Falls back to fio's reported read.iops when duration is unknown.
+
+def _fmt_delta_mib(nbytes):
+    if nbytes is None:
+        return "n/a"
+    sign = "+" if nbytes > 0 else ""
+    return f"{sign}{nbytes / (1024 * 1024):,.1f}"
+
+
+def _fmt_num(v, decimals=1):
+    if v is None:
+        return "n/a"
+    if decimals == 0:
+        return f"{v:,.0f}"
+    return f"{v:,.{decimals}f}"
+
+
+def _csv_int(row, key, *, allow_neg=False):
+    """Parse an int CSV field; treat missing / harness sentinel (-1) as None."""
+    if key not in row:
+        return None
+    try:
+        v = int(row[key])
+    except (TypeError, ValueError):
+        return None
+    if v == -1 and not allow_neg:
+        return None
+    if not allow_neg and v < 0:
+        return None
+    return v
+
+
+def report_mem_io_util(results_dir):
+    """Per-phase page-cache residency + device read IO utilization.
+
+    file     = memory.stat file at phase end (page-cache bytes)
+    Δfile    = file_bytes_delta over the phase
+    rios/s   = rios_delta / duration (completed device reads)
+    Δrios    = io.stat rios delta over the phase
     """
-    print("\n## \U0001f4ca AVG READS / SEC (fio logical reads per phase)")
+    print("\n## \U0001f4ca MEMORY + IO UTILIZATION (per phase)")
     print("=" * 50)
-    print("  avg_reads/s = fio read.total_ios / phase duration (memstat wall_time).")
+    print("  file  = memory.stat file at phase end (page cache held).")
+    print("  Δfile = change in file over the phase.")
+    print("  rios/s = Δrios / duration (cgroup io.stat completed reads).")
 
     memstat_dir = os.path.join(results_dir, "memstat")
     memstat_files = sorted(glob(os.path.join(memstat_dir, "*.csv")))
     if not memstat_files:
-        print("  (no memstat csv found — needs --cgroup-config for phase windows)")
-        # Still try fio JSONs alone with fio-reported iops
-        files = sorted(glob(os.path.join(results_dir, "*_p*.json")))
-        if not files:
-            return
-        for path in files:
-            data = load_json(path)
-            if not data or "jobs" not in data:
-                continue
-            name = os.path.basename(path).replace(".json", "")
-            for job in data["jobs"]:
-                iops = job.get("read", {}).get("iops")
-                total = job.get("read", {}).get("total_ios", 0)
-                if iops is None and total <= 0:
-                    continue
-                line = f"  {name}:"
-                if iops is not None:
-                    line += f" avg_reads/s={iops:.1f}"
-                if total:
-                    line += f"  total_reads={total:,}"
-                print(line)
+        print("  (no memstat csv found — needs --cgroup-config)")
         return
 
+    hdr = (f"  {'Client':<22} {'Ph':>3} {'file MiB':>10} {'Δfile MiB':>10} "
+           f"{'rios/s':>12} {'Δrios':>12} {'dur s':>6}")
+    print()
+    print(hdr)
+    print("  " + "-" * (len(hdr) - 2))
+
+    any_row = False
     for mpath in memstat_files:
         client_mode = os.path.basename(mpath).replace(".csv", "")
-        client, mode = _split_client_mode(client_mode)
-        if not mode:
-            continue
         windows = _phase_windows(mpath)
         if not windows:
             continue
 
-        print(f"\n**{client_mode}:**")
+        after = {}
+        with open(mpath) as f:
+            for row in csv.DictReader(f):
+                if row.get("when") != "after":
+                    continue
+                try:
+                    ph = int(row["phase"])
+                except (KeyError, ValueError, TypeError):
+                    continue
+                after[ph] = row
+
         for ph in sorted(windows):
             before_ts, after_ts = windows[ph]
             duration = max(0, after_ts - before_ts)
-
-            data = load_json(os.path.join(results_dir, f"{client}_{mode}_p{ph}.json"))
-            total_ios = 0
-            fio_iops = 0.0
-            if data and "jobs" in data:
-                for job in data["jobs"]:
-                    total_ios += job.get("read", {}).get("total_ios", 0)
-                    fio_iops += float(job.get("read", {}).get("iops") or 0.0)
-
-            if total_ios <= 0 and fio_iops <= 0:
-                print(f"  phase {ph}: (no fio read ios recorded)")
+            row = after.get(ph)
+            if not row:
                 continue
 
-            if duration > 0 and total_ios > 0:
-                avg = total_ios / duration
-                print(f"  phase {ph}: avg_reads/s={avg:,.1f}  "
-                      f"total_reads={total_ios:,}  duration={duration}s")
-            else:
-                print(f"  phase {ph}: avg_reads/s={fio_iops:,.1f}  "
-                      f"total_reads={total_ios:,}  (fio iops; no phase duration)")
+            # file_bytes_delta can be negative (cache shrink); -1 is sentinel only
+            # when the harness could not compute a delta.
+            file_b = _csv_int(row, "file_bytes")
+            file_d = _csv_int(row, "file_bytes_delta", allow_neg=True)
+            if file_d == -1:
+                file_d = None
+            rios_d = _csv_int(row, "rios_delta")
+            rios_rate = (rios_d / duration) if (rios_d is not None and duration > 0) else None
+
+            if file_b is None and file_d is None and rios_d is None:
+                continue
+
+            print(f"  {client_mode:<22} {ph:>3} {_fmt_mib(file_b):>10} "
+                  f"{_fmt_delta_mib(file_d):>10} {_fmt_num(rios_rate):>12} "
+                  f"{_fmt_num(rios_d, 0):>12} {duration:>6}")
+            any_row = True
+
+    if not any_row:
+        print("  (no file/rios columns — re-run benchmark to capture "
+              "memory.stat file + io.stat)")
 
 
 def main():
@@ -494,8 +533,10 @@ def main():
     report_latency(results_dir)
     report_refaults(results_dir)
     report_memory(results_dir)
-    report_read_rate(results_dir)
-    report_dirty(results_dir)
+    report_mem_io_util(results_dir)
+    # Mechanism 2 fingerprint (dirty writeback) — keep for later; not primary for
+    # current cached-read fairness readout.
+    # report_dirty(results_dir)
     report_psi(results_dir)
     print()
 

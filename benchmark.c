@@ -8,7 +8,7 @@
  *   Mechanism 2 — eviction + dirty writeback contention (buffered writer)
  *
  * This file drives fio, sets up cgroups, samples pressure/dirty-page state,
- * and snapshots per-cgroup memory.stat before/after each phase.
+ * and snapshots per-cgroup memory.stat + io.stat before/after each phase.
  *
  * Optional bpftrace debug: entry counts (psi_memstall_enter + sched_switch
  *   in_iowait), on by default; disable with --no-bpftrace. Primary PSI metrics
@@ -562,6 +562,29 @@ static long read_cgroup_scalar(const char *cgroup_name, const char *filename) {
     return found;
 }
 
+/* Sum completed read IOs (rios) across all devices in cgroup io.stat.
+ * Returns 0 if the file exists but lists no devices yet; -1 if unreadable. */
+static long read_iostat_rios(const char *cgroup_name) {
+    if (!is_linux()) return -1;
+    char p[MAX_CMD];
+    snprintf(p, sizeof(p), "%s/%s/io.stat", CGROUP_ROOT, cgroup_name);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    long total = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *save = NULL;
+        char *tok = strtok_r(line, " \t\n", &save); /* maj:min */
+        if (!tok) continue;
+        while ((tok = strtok_r(NULL, " \t\n", &save)) != NULL) {
+            if (!strncmp(tok, "rios=", 5))
+                total += strtol(tok + 5, NULL, 10);
+        }
+    }
+    fclose(f);
+    return total;
+}
+
 /* Append a before/after memstat row to memstat/<client>_<mode>.csv
  *
  *   prev_refault : previous phase-"before" absolute refault (for per-phase delta)
@@ -574,7 +597,9 @@ static void record_memstat(const char *cgroup_name, const char *client,
                            long prev_memcur, long *out_memcur,
                            long base_refault,
                            long prev_pgfault, long *out_pgfault,
-                           long prev_pgmajfault, long *out_pgmajfault) {
+                           long prev_pgmajfault, long *out_pgmajfault,
+                           long prev_rios, long *out_rios,
+                           long prev_file, long *out_file) {
     long refault = read_memstat_field(cgroup_name, "workingset_refault_file");
     if (out_refault) *out_refault = refault;
     long memcur = read_cgroup_scalar(cgroup_name, "memory.current");
@@ -585,6 +610,14 @@ static void record_memstat(const char *cgroup_name, const char *client,
     if (out_pgfault) *out_pgfault = pgfault;
     long pgmajfault = read_memstat_field(cgroup_name, "pgmajfault");
     if (out_pgmajfault) *out_pgmajfault = pgmajfault;
+
+    /* cgroup memory.stat file = page-cache bytes charged to this cgroup */
+    long file_bytes = read_memstat_field(cgroup_name, "file");
+    if (out_file) *out_file = file_bytes;
+
+    /* cgroup io.stat completed read IOs (summed across devices) */
+    long rios = read_iostat_rios(cgroup_name);
+    if (out_rios) *out_rios = rios;
 
     char dir[MAX_CMD], path[MAX_CMD];
     ensure_subdir(opt.output_dir, "memstat", dir, sizeof(dir));
@@ -597,7 +630,8 @@ static void record_memstat(const char *cgroup_name, const char *client,
         fprintf(f, "phase,when,wall_time,workingset_refault_file,"
                    "workingset_refault_file_delta,workingset_refault_file_total,"
                    "memory_current_bytes,memory_current_bytes_delta,"
-                   "pgfault,pgfault_delta,pgmajfault,pgmajfault_delta\n");
+                   "pgfault,pgfault_delta,pgmajfault,pgmajfault_delta,"
+                   "rios,rios_delta,file_bytes,file_bytes_delta\n");
     bool is_after = when && !strcmp(when, "after");
     long delta = (is_after && prev_refault >= 0 && refault >= 0)
                      ? refault - prev_refault : -1;
@@ -610,9 +644,14 @@ static void record_memstat(const char *cgroup_name, const char *client,
                      ? pgfault - prev_pgfault : -1;
     long pgmajdelta = (is_after && prev_pgmajfault >= 0 && pgmajfault >= 0)
                      ? pgmajfault - prev_pgmajfault : -1;
-    fprintf(f, "%d,%s,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+    long riosdelta = (is_after && prev_rios >= 0 && rios >= 0)
+                     ? rios - prev_rios : -1;
+    long filedelta = (is_after && prev_file >= 0 && file_bytes >= 0)
+                     ? file_bytes - prev_file : -1;
+    fprintf(f, "%d,%s,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
             phase, when, (long)time(NULL), refault, delta, total, memcur, memdelta,
-            pgfault, pgfdelta, pgmajfault, pgmajdelta);
+            pgfault, pgfdelta, pgmajfault, pgmajdelta, rios, riosdelta,
+            file_bytes, filedelta);
     fclose(f);
 }
 
@@ -1179,16 +1218,21 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
         long prev_memcur[MAX_CLIENTS];
         long prev_pgfault[MAX_CLIENTS];
         long prev_pgmajfault[MAX_CLIENTS];
+        long prev_rios[MAX_CLIENTS];
+        long prev_file[MAX_CLIENTS];
         for (int i = 0; i < n_clients; i++) {
             prev_refault[i] = -1;
             prev_memcur[i] = -1;
             prev_pgfault[i] = -1;
             prev_pgmajfault[i] = -1;
+            prev_rios[i] = -1;
+            prev_file[i] = -1;
             const CgroupConfig *g = cgset ? cgroup_for_client(cgset, client_names[i]) : NULL;
             if (!g) continue;
             record_memstat(g->cgroup_name, client_names[i], mode_str, ph, "before",
                            -1, &prev_refault[i], -1, &prev_memcur[i], base_refault[i],
-                           -1, &prev_pgfault[i], -1, &prev_pgmajfault[i]);
+                           -1, &prev_pgfault[i], -1, &prev_pgmajfault[i],
+                           -1, &prev_rios[i], -1, &prev_file[i]);
         }
 
         /* timed measurement: spawn all clients' phase-ph concurrently */
@@ -1209,13 +1253,15 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
             if (pids[i] > 0) waitpid(pids[i], NULL, 0);
         // (void)npids;
 
-        /* after-snapshot -> computes workingset_refault_file_delta */
+        /* after-snapshot -> computes workingset_refault_file_delta / rios_delta /
+         * file_bytes_delta */
         for (int i = 0; i < n_clients; i++) {
             const CgroupConfig *g = cgset ? cgroup_for_client(cgset, client_names[i]) : NULL;
             if (!g) continue;
             record_memstat(g->cgroup_name, client_names[i], mode_str, ph, "after",
                            prev_refault[i], NULL, prev_memcur[i], NULL, base_refault[i],
-                           prev_pgfault[i], NULL, prev_pgmajfault[i], NULL);
+                           prev_pgfault[i], NULL, prev_pgmajfault[i], NULL,
+                           prev_rios[i], NULL, prev_file[i], NULL);
         }
     }
 

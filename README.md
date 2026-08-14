@@ -258,8 +258,8 @@ churn between tenants.
 - **PSI entry counts (default; `--no-bpftrace` to skip)** — debug-only counts of
   `psi_memstall_enter` and sched_switch-with-`in_iowait`, plus per-logical-read
   ratios in `psi_entries/`. **Not** cache miss rates and **not** stall duration.
-- **Average reads/s** — fio logical `read.total_ios` / phase duration, per
-  client per phase.
+- **Memory + IO utilization** — per phase: `memory.stat` `file` (page cache
+  held) and `io.stat` `Δrios` / duration (completed device reads).
 - **iostat** read/write latency & queue depth — writeback contention.
 - **IOPS / BW** — secondary throughput context.
 - `/proc/vmstat` `nr_dirty` / `nr_writeback` and per-cgroup `file_dirty` at 1s.
