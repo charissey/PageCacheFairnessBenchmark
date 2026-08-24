@@ -1,5 +1,6 @@
 CC      ?= gcc
 CFLAGS  ?= -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE
+LDFLAGS ?= -lm
 TARGET   = benchmark
 SRC      = benchmark.c
 
@@ -8,7 +9,7 @@ SRC      = benchmark.c
 all: $(TARGET)
 
 $(TARGET): $(SRC)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 clean:
 	rm -f $(TARGET)

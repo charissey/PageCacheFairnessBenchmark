@@ -43,8 +43,12 @@ PageCacheFairnessBenchmark/
 ├── Dockerfile                     # Ubuntu image with fio + build deps
 ├── .dockerignore                  # Keep test files / results out of the image
 ├── benchmark_analysis.py          # Results analysis (fio + PSI + refaults)
+├── senpai.py                      # Optional — only if using --senpai (see below)
 ├── results/                       # Example / per-run results directories
 │   ├── *.json                     # Raw fio output (per client per phase)
+│   ├── clat/                      # Per-IO fio clat logs (client1, default on)
+│   ├── timeseries/                # 1 Hz latency + cgroup + senpai CSVs
+│   ├── senpai/                    # senpai.py stdout when --senpai is used
 │   ├── iostat/                    # iostat -dx logs
 │   ├── psi/                       # Per-cgroup PSI time series (CSV)
 │   ├── psi_entries/               # bpftrace entry-count CSVs (default on)
@@ -221,6 +225,141 @@ Use `-o <dir>` per case so `benchmark_analysis.py` can compare them side by side
 ./benchmark_analysis.py results/cached_dual
 ```
 
+The per-second **timeseries** summary is printed only when the run used
+`--senpai` (detected via `senpai/.enabled` or `senpai/senpai_*.log`).
+
+## Senpai and 1 Hz timeseries
+
+[Senpai](https://github.com/facebookincubator/senpai) is Facebook's automated
+memory-sizing tool. It drives a cgroup's `memory.high` using PSI until cold
+pages are reclaimed — useful for restricting Tenant B (`client2_noisy`) while
+watching whether Tenant A's latency improves.
+
+The harness records **1 Hz timeseries** by default (Linux + cgroups): client1
+read latency percentiles, per-tenant cgroup memory/PSI, and `memory.high`
+change events when Senpai (or anything else) adjusts client2's limit.
+
+> **Platform:** cgroups, PSI, timeseries, and `--senpai` require **Linux
+> (cgroup v2)** and `sudo`. macOS is build-only.
+
+### senpai.py — do you need it?
+
+**Only if you use `--senpai`.** Without that flag you do not need `senpai.py`;
+run the benchmark normally, or start Senpai manually in a second terminal.
+
+To enable built-in Senpai, place `senpai.py` in the repo root (or pass
+`--senpai-script PATH`). One-time download:
+
+```bash
+curl -O https://raw.githubusercontent.com/facebookincubator/senpai/main/senpai.py
+```
+
+Alternatives: clone [facebookincubator/senpai](https://github.com/facebookincubator/senpai)
+and point `--senpai-script` at the file.
+
+If `--senpai` is set but the script is missing, the benchmark **still runs**;
+you'll see a warning and Senpai won't start.
+
+### Run dual with Senpai in one command
+
+```bash
+make
+mkdir -p results/senpai
+
+sudo ./benchmark -v --drop-once --senpai \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+
+./benchmark_analysis.py results/senpai
+```
+
+The **1 Hz TIMESERIES** section in the analysis output appears only for runs
+started with `--senpai`. CSVs in `timeseries/` are still written whenever
+recording is enabled (default); view them directly or use the analysis script
+on a `--senpai` results directory.
+
+This starts the benchmark, forks `senpai.py` on **`client2_noisy`**'s cgroup in
+the background, and stops Senpai when the run finishes. No second terminal.
+
+Senpai stdout → `results/senpai/senpai/senpai_client2_noisy_cached.log`.
+
+### Senpai tuning flags
+
+Defaults match a shared 2G pool (`--senpai-max-size 2G`). Override as needed:
+
+```bash
+sudo ./benchmark -v --drop-once --senpai \
+  --senpai-script ./senpai.py \
+  --senpai-client client2_noisy \
+  --senpai-min-size 768M \
+  --senpai-max-size 2G \
+  --senpai-interval 6 \
+  --senpai-pressure 10000 \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--senpai` | off | Enable background Senpai on a tenant cgroup |
+| `--senpai-script` | `./senpai.py` | Path to senpai.py |
+| `--senpai-client` | `client2_noisy` | INI section / cgroup tenant to size |
+| `--senpai-min-size` | `100M` | Floor for `memory.high` |
+| `--senpai-max-size` | `2G` | Ceiling (match parent `memory.max`) |
+| `--senpai-interval` | `6` | Seconds between probe/backoff steps |
+| `--senpai-pressure` | `10000` | Allowed memory-stall μs before backoff |
+
+`--senpai` requires `--cgroup-config`.
+
+### Manual Senpai (without `--senpai`)
+
+```bash
+# Terminal 1
+sudo ./benchmark -v --drop-once \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+
+# Terminal 2 — after cgroup exists
+until [ -f /sys/fs/cgroup/clients/client2_noisy/memory.pressure ]; do sleep 0.5; done
+sudo python3 senpai.py /sys/fs/cgroup/clients/client2_noisy \
+  --min-size $((100<<20)) --max-size $((2<<30)) \
+  --interval 6 --pressure 10000 \
+  2>&1 | tee results/senpai/senpai_client2.log
+```
+
+The harness still records `memory.high` changes in `timeseries/` even when
+Senpai is started manually.
+
+### 1 Hz timeseries output (`timeseries/`)
+
+All CSVs use **`wall_time`** (unix seconds) for alignment.
+
+| File | Rate | Contents |
+|------|------|----------|
+| `client1_steady_latency_<mode>.csv` | 1 Hz | `p50_us`, `p95_us`, `p99_us`, `p999_us`, `iops` |
+| `client1_steady_<mode>.csv` | 1 Hz | `memory.current`, `file`, `workingset_refault_file`, memory/io PSI |
+| `client2_noisy_<mode>.csv` | 1 Hz | same + sampled `memory_high_bytes` |
+| `senpai_memory_high_<mode>.csv` | on change | `memory_high_bytes`, `previous_memory_high_bytes` |
+
+Raw per-IO clat samples (large at 50k IOPS) land in `clat/`.
+
+Disable recording if needed:
+
+- `--no-timeseries` — skip all `timeseries/` CSVs and the `memory.high` watcher
+- `--no-clat-log` — skip client1 fio clat logs (no per-second latency series)
+
+### Interpreting Senpai runs
+
+- **Stable `limit=` in the senpai log** under load ≈ B's working set at that
+  pressure target — not proof that A is fully protected.
+- Senpai only adjusts **`memory.high`** from **memory** PSI; it does not size
+  for **I/O** queueing or dirty writeback (Mechanism 2 can still hurt A's p99).
+- Compare A's phase-1 p99 / refaults against an unrestricted `dual` baseline in
+  another `-o` directory.
+
 ## 📈 Understanding Results
 
 ### What to look for
@@ -263,6 +402,9 @@ churn between tenants.
 - **iostat** read/write latency & queue depth — writeback contention.
 - **IOPS / BW** — secondary throughput context.
 - `/proc/vmstat` `nr_dirty` / `nr_writeback` and per-cgroup `file_dirty` at 1s.
+- **1 Hz timeseries** (`timeseries/`, default on) — client1 p50/p95/p99/p99.9 +
+  IOPS; per-tenant `memory.current`, `file`, refaults, PSI; client2
+  `memory.high` samples + change log when Senpai runs.
 
 ## ⚙️ Configuration
 
@@ -353,6 +495,11 @@ Results are saved under the `-o` directory (e.g. `results/cached_dual/`):
 - **dirty**: `dirty/vmstat_<mode>.csv`, `dirty/<cg>_<mode>_dirty.csv`
 - **memstat**: `memstat/<client>_<mode>.csv` — before/after each phase with
   `workingset_refault_file_delta`, `memory_current_*`, fault deltas
+- **timeseries**: `timeseries/client1_steady_latency_<mode>.csv` (1 Hz p50–p99.9
+  + IOPS), `timeseries/client{1,2}_*.csv` (cgroup memory + PSI),
+  `timeseries/senpai_memory_high_<mode>.csv` (Senpai `memory.high` changes)
+- **senpai**: `senpai/senpai_<client>_<mode>.log` — when `--senpai` is used
+- **clat**: `clat/` — raw fio per-IO latency logs for client1 (for timeseries)
 
 ## 🛠 Troubleshooting
 
@@ -458,8 +605,14 @@ phase_0_ioengine = libaio
 ```bash
 ./benchmark --help
 ./benchmark -v --drop-once --cgroup-config cgroup_shared.ini -m cached -o results/cached_dual dual
+./benchmark -v --drop-once --senpai --cgroup-config cgroup_shared.ini -m cached -o results/senpai dual
 ./benchmark -c fairness_configs.ini -o results/ client1_steady
 ```
+
+Senpai-related flags: `--senpai`, `--senpai-script`, `--senpai-client`,
+`--senpai-min-size`, `--senpai-max-size`, `--senpai-interval`,
+`--senpai-pressure`. Timeseries: `--no-timeseries`, `--no-clat-log`.
+See [Senpai and 1 Hz timeseries](#senpai-and-1-hz-timeseries).
 
 ## Repository Status
 
@@ -480,7 +633,7 @@ The harness is **implemented and runnable on Linux (cgroup v2)**.
 
 ### Harness
 
-- **CLI:** `--config`, `--cgroup-config`, `-o`, `-m cached|direct|both`, `--no-cgroup`, `--no-psi`, `--no-bpftrace`, `--drop-once`, `-v`
+- **CLI:** `--config`, `--cgroup-config`, `-o`, `-m cached|direct|both`, `--no-cgroup`, `--no-psi`, `--no-bpftrace`, `--drop-once`, `--senpai`, `--no-timeseries`, `--no-clat-log`, `-v`
 - **Modes:** `dual` (`client1_steady` + `client2_noisy`), single section name, `all`
 - **Cache:** `drop_caches()` before every cached phase by default; `--drop-once` drops only before phase 0. Cached mode also passes `--invalidate=0` so fio does not discard the warm set at job start.
 - **Test files:** `test_file_<client>_<file_size>` created lazily by the harness
@@ -501,6 +654,10 @@ The harness is **implemented and runnable on Linux (cgroup v2)**.
 - **PSI entries (debug):** `psi_entries/run_<mode>.csv` (+ `probe_*.bt`, `cgroup_ids_*.txt`)
 - **vmstat:** `dirty/vmstat_<mode>.csv`
 - **Per-cgroup dirty:** `dirty/<cgroup>_<mode>_dirty.csv`
+- **timeseries (default):** `timeseries/` — client1 latency percentiles + cgroup
+  memory/PSI; `senpai_memory_high_<mode>.csv` on every client2 `memory.high` change
+- **clat (default for client1):** `clat/` — fio `write_lat_log` for 1 Hz p99 aggregation
+- **senpai (optional):** `--senpai` → `senpai/senpai_<client>_<mode>.log`
 
 Requires `--cgroup-config` for per-tenant memstat/PSI/dirty.
 

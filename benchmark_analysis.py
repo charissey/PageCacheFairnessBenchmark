@@ -3,6 +3,7 @@
 
 Reads a results directory produced by ./benchmark and reports:
   * Tenant A avg / p50 / p99 / p999 read latency (from fio clat_ns)
+  * 1 Hz timeseries (timeseries/) — reported only for --senpai runs
   * IOPS / bandwidth (secondary context)
   * workingset_refault_file_delta per phase per cgroup (from memstat/)
   * dirty-page pressure (from dirty/ — [TODO-3] vmstat + file_dirty samples)
@@ -520,6 +521,74 @@ def report_mem_io_util(results_dir):
               "memory.stat file + io.stat)")
 
 
+def _senpai_run(results_dir):
+    """True if benchmark was started with --senpai (marker or senpai log present)."""
+    if os.path.isfile(os.path.join(results_dir, "senpai", ".enabled")):
+        return True
+    return bool(glob(os.path.join(results_dir, "senpai", "senpai_*.log")))
+
+
+def report_timeseries(results_dir):
+    if not _senpai_run(results_dir):
+        return
+    print("\n## \U0001f4ca 1 Hz TIMESERIES (--senpai run)")
+    print("=" * 50)
+    ts_dir = os.path.join(results_dir, "timeseries")
+    if not os.path.isdir(ts_dir):
+        print("  (no timeseries/ — re-run benchmark on Linux with cgroups)")
+        return
+
+    lat_path = sorted(glob(os.path.join(ts_dir, "client1_steady_latency_*.csv")))
+    if lat_path:
+        path = lat_path[0]
+        rows = list(csv.DictReader(open(path)))
+        if rows:
+            print(f"  client1 latency: {path} ({len(rows)} seconds)")
+            print(f"    {'wall_time':>12} {'p50':>8} {'p95':>8} {'p99':>8} "
+                  f"{'p999':>8} {'iops':>7}")
+            show = rows if len(rows) <= 8 else rows[:3] + [None] + rows[-3:]
+            for row in show:
+                if row is None:
+                    print(f"    {'...':>12}")
+                    continue
+                print(f"    {row['wall_time']:>12} "
+                      f"{float(row['p50_us']):8.1f} "
+                      f"{float(row['p95_us']):8.1f} "
+                      f"{float(row['p99_us']):8.1f} "
+                      f"{float(row['p999_us']):8.1f} "
+                      f"{row['iops']:>7}")
+        else:
+            print(f"  client1 latency: {path} (empty)")
+
+    for pattern in ("client1_steady_*.csv", "client2_noisy_*.csv"):
+        for path in sorted(glob(os.path.join(ts_dir, pattern))):
+            if "latency" in path or "senpai" in path:
+                continue
+            rows = list(csv.DictReader(open(path)))
+            name = os.path.basename(path)
+            print(f"  cgroup {name}: {len(rows)} samples")
+            if rows:
+                last = rows[-1]
+                extra = ""
+                if "memory_high_bytes" in last:
+                    extra = f" memory.high={last['memory_high_bytes']}"
+                print(f"    last: mem.current={last.get('memory_current_bytes')} "
+                      f"file={last.get('file_bytes')} "
+                      f"refault={last.get('workingset_refault_file')}"
+                      f"{extra}")
+
+    senpai = sorted(glob(os.path.join(ts_dir, "senpai_memory_high_*.csv")))
+    if senpai:
+        path = senpai[0]
+        rows = list(csv.DictReader(open(path)))
+        print(f"  senpai memory.high changes: {path} ({len(rows)} events)")
+        for row in rows[:5]:
+            print(f"    t={row['wall_time']}  "
+                  f"{row['previous_memory_high_bytes']} -> {row['memory_high_bytes']}")
+        if len(rows) > 5:
+            print(f"    ... ({len(rows) - 5} more)")
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -531,6 +600,7 @@ def main():
 
     print(f"# Page-Cache Fairness Analysis — {results_dir}")
     report_latency(results_dir)
+    report_timeseries(results_dir)
     report_refaults(results_dir)
     report_memory(results_dir)
     report_mem_io_util(results_dir)
