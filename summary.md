@@ -55,10 +55,14 @@ penalty beyond what memory sizing alone can fix — the core result.
 | `cgroup_shared.ini` | Shared-pool cgroup layout (2G parent cap; both tenants under it). |
 | `cgroup_isolated.ini` | Isolated layout (separate per-tenant cgroups; `memory.low` optional — commented out by default). |
 | `check_cgroups.sh` | Pre-flight cgroup v2 validation (mirrors harness cgroup setup). |
-| `setup_test_files.sh` | One-time creation of dense `test_file_1G` / `test_file_8G` (reuse across runs). |
-| `Makefile` | Build + convenience run targets. |
-| `benchmark_analysis.py` | Reads a results dir and prints p99, refault deltas, dirty-page peaks, PSI stalls. |
-| `benchmark_results/` | Output (created on first run). |
+| `setup_test_files.sh` | Optional one-time creation of dense size-tagged test files. |
+| `Makefile` | Build + convenience run targets (`-lm` for the clat percentile math). |
+| `benchmark_analysis.py` | Reads a results dir and prints p99, refault deltas, per-phase memory/IO utilization, PSI stalls. |
+| `report_io_utilization.py` | Per-second join: p99, `io.stat` throughput, `io.pressure`, page-cache residency. |
+| `report_latency_timeseries.py` | Per-second join: Client1 p99 vs Client2 `memory.high`, labeled by phase. |
+| `senpai.py` | **Optional** — only needed with `--senpai` (see §14). |
+| `Dockerfile` | Ubuntu image with fio + build deps. |
+| `benchmark_results/` | Output (created on first run; `-o` overrides). |
 | `summary.md` | This document. |
 
 ---
@@ -79,9 +83,10 @@ top-to-bottom:
    and writes `memory.max` / `memory.low` / `io.weight`.
    `enable_controllers()` writes `+memory +io` into each parent's
    `cgroup.subtree_control` so nested cgroups actually expose those knobs.
-4. **memory.stat snapshots** — `record_memstat()` reads
-   `workingset_refault_file` before and after each phase and writes the
-   **delta** to `memstat/<client>_<mode>.csv`.
+4. **memory.stat / io.stat snapshots** — `record_memstat()` reads
+   `workingset_refault_file`, `memory.current`, `pgfault`, `pgmajfault`,
+   `file`, and `io.stat` `rios` before and after each phase and writes the
+   **deltas** to `memstat/<client>_<mode>.csv`.
 5. **Telemetry sampler** — a forked child (`run_sampler()`) that every second
    samples:
    - `/proc/vmstat`: `nr_dirty`, `nr_writeback`, `pgpgin`, `pgscan_kswapd`
@@ -90,24 +95,35 @@ top-to-bottom:
      → `dirty/<cg>_<mode>_dirty.csv`
    - per-cgroup PSI: `memory.pressure` + `io.pressure` `some` totals
      → `psi/<cg>_<mode>.csv`
+   - per-tenant 1 Hz timeseries: `memory.current`, `memory.stat` `file`,
+     refaults, memory/io PSI totals, and `io.stat` `rios`/`wios`/`rbytes`/
+     `wbytes` (plus `memory.high` for client2)
+     → `timeseries/<client>_<mode>.csv`
    - bpftrace (default): cumulative memstall / iowait entry counts
      → `psi_entries/run_<mode>.csv`
 6. **iostat logger** — `start_iostat()` forks `iostat -dx 1` into
    `iostat/run_<mode>.iostat`.
+6b. **clat aggregators + Senpai watcher** — one forked child per tenant tails
+   fio's `write_lat_log` output in `clat/` and emits 1 Hz p50/p95/p99/p99.9 +
+   IOPS to `timeseries/<client>_latency_<mode>.csv`; a 200 ms watcher logs every
+   client2 `memory.high` change to `timeseries/senpai_memory_high_<mode>.csv`.
+   Disable with `--no-clat-log` / `--no-timeseries`.
 7. **fio command builder** — `build_fio_cmd()` turns a `PhaseConfig` into an
    `fio` command line, including `--output-format=json+` so the JSON contains
    `clat_ns.percentile` (p99/p999).
-8. **Test-file management** — size-tagged paths (`test_file_1G`,
-   `test_file_8G`). Prefer `./setup_test_files.sh` (or `make setup-files`)
-   once; `ensure_test_file()` lazily fills missing/wrong-sized files with
-   real writes (not `--create_only`). `drop_caches()` flushes the page cache
-   before each cached-mode phase.
+8. **Test-file management** — the harness auto-creates
+   `test_file_<client>_<file_size>` (e.g. `test_file_client1_steady_512M`,
+   `test_file_client2_noisy_32G`) via `ensure_test_file()`.
+   `./setup_test_files.sh` / `make setup-files` is optional and uses a
+   different `test_file_<size>` scheme. `drop_caches()` flushes the page cache
+   before each cached-mode phase (or only before phase 0 with `--drop-once`).
 9. **Run orchestration** — `run_clients()` pre-creates files, starts the
-   sampler + iostat (+ bpftrace unless `--no-bpftrace`), then for each phase: drops caches, takes a "before"
-   memstat snapshot, forks all clients' fio for that phase concurrently
-   (each joining its cgroup via `cgroup.procs`), waits, takes an "after"
-   snapshot (computing the refault delta), and finally writes a line to
-   `summary.txt`.
+   sampler + iostat + clat aggregators + `memory.high` watcher (+ bpftrace
+   unless `--no-bpftrace`, + `senpai.py` with `--senpai`), then for each phase:
+   drops caches, takes a "before" memstat snapshot, forks all clients' fio for
+   that phase concurrently (each joining its cgroup via `cgroup.procs`), waits,
+   takes an "after" snapshot (computing refault / `rios` / `file` deltas), and
+   finally writes a line to `summary.txt`.
 10. **CLI** — `main()` parses options and dispatches `dual` / `all` / a single
     named workload.
 
@@ -142,7 +158,10 @@ benchmark_results/
 ├── psi_entries/run_<mode>.csv      # bpftrace entry counts (default)
 ├── psi_entries/probe_<mode>.bt     # generated bpftrace script
 ├── psi_entries/cgroup_ids_<mode>.txt
-├── memstat/<client>_<mode>.csv     # phase, when, workingset_refault_file, delta
+├── memstat/<client>_<mode>.csv     # phase, when, refault/memory.current/pgfault/rios/file + deltas
+├── clat/                           # fio write_lat_log per-IO samples + generated .fio jobs
+├── timeseries/                     # 1 Hz latency + cgroup/io.stat CSVs (see §14)
+├── senpai/senpai_<client>_<mode>.log  # only with --senpai
 └── dirty/
     ├── vmstat_<mode>.csv           # ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
     └── <cg>_<mode>_dirty.csv       # ts, file_dirty, file_writeback
@@ -151,9 +170,13 @@ benchmark_results/
 | Metric | Meaning | Source |
 |---|---|---|
 | **p99 / p999 read latency (µs)** | The objective. Lower & flatter under interference = better isolation. | fio `clat_ns.percentile` |
+| **Per-second p99** | 1 Hz p50/p95/p99/p99.9 + IOPS per tenant, for aligning damage with phases. | `timeseries/<client>_latency_<mode>.csv` |
 | **`workingset_refault_file_delta`** | Pages a tenant evicted and had to re-fault per phase (× 4 KiB ≈ bytes re-read). Direct eviction-churn measure. | `memstat/` |
-| **PSI `some` stall (memory, io)** | Per-cgroup time stalled on memory / io. | `psi/` |
+| **`file` (page cache held)** | Per-cgroup page-cache residency; per phase and at 1 Hz. | `memstat/`, `timeseries/` |
+| **`io.stat` `rios`/`rbytes`** | Completed device reads and **actual bytes** → per-second MiB/s. | `memstat/`, `timeseries/` |
+| **PSI `some` stall (memory, io)** | Per-cgroup time stalled on memory / io (cumulative µs; diff for per-second). | `psi/`, `timeseries/` |
 | **PSI entry counts (debug)** | memstall / iowait entries per logical read (not misses). | `psi_entries/` |
+| **`memory.high`** | Client2 limit, sampled at 1 Hz and logged on every change (Senpai). | `timeseries/` |
 | **`nr_dirty` / `nr_writeback`, `file_dirty`** | Dirty-page accumulation & writeback — Mechanism 2's fingerprint. | `dirty/` |
 | **iostat r/w latency & queue depth** | Surfaces writeback contention at the device. | `iostat/` |
 | **IOPS / BW** | Secondary throughput context, not the objective. | fio JSON |
@@ -173,9 +196,10 @@ stat -fc %T /sys/fs/cgroup
 cat /proc/pressure/memory
 ```
 
-Also ensure enough disk: default test files are 1G + 8G (~9 GB); Case 4 uses a
-48G file. `df -h .` before running. Create them once with
-`make setup-files` (or `./setup_test_files.sh 1G 8G 48G`).
+Also ensure enough disk: current defaults are **512M (A) + 32G (B) ≈ 33 GB**.
+`df -h .` before running. The harness creates
+`test_file_<client>_<file_size>` automatically on first use; `make setup-files`
+is optional and uses a different `test_file_<size>` naming scheme.
 
 ### cgroup pre-flight check
 
@@ -190,9 +214,9 @@ sudo ./check_cgroups.sh --cgroup-config cgroup_isolated.ini
 ## 6. Build
 
 ```bash
-make            # produces ./benchmark
-make setup-files  # dense test_file_1G + test_file_8G (once, ~9 GB)
-make clean      # remove the binary
+make              # produces ./benchmark (links -lm for clat percentiles)
+make setup-files  # optional dense size-tagged test files
+make clean        # remove the binary
 ```
 
 > **Makefile note:** the run-everything target is `make run-all` (not
@@ -207,12 +231,19 @@ make clean      # remove the binary
 # A + B interference in cached mode, shared 2G cache pool.
 # sudo is required for drop_caches + cgroup setup.
 sudo ./check_cgroups.sh --cgroup-config cgroup_shared.ini
-sudo ./benchmark --cgroup-config cgroup_shared.ini -m cached dual
+sudo ./benchmark -v --drop-once --cgroup-config cgroup_shared.ini \
+  -m cached -o results/cached_dual dual
 
 # Analyze
-./benchmark_analysis.py benchmark_results/
-cat benchmark_results/summary.txt
+./benchmark_analysis.py results/cached_dual
+./report_io_utilization.py results/cached_dual        # per-second p99 vs io.stat / io.pressure
+./report_latency_timeseries.py results/cached_dual    # per-second p99 vs memory.high
+cat results/cached_dual/summary.txt
 ```
+
+> The results directory is created by `sudo`, so the report scripts may not be
+> able to write their CSVs into it. Either `sudo chown -R $USER results/<dir>`
+> or pass `-o ~/some.csv`; the table still prints either way.
 
 > **Always run writer-B pairings with `-m cached`.** In `direct` mode fio
 > bypasses the page cache, produces no dirty pages, and Mechanism 2 vanishes.
@@ -326,6 +357,17 @@ read vs write B; plot B intensity (X) vs A p99 (Y).
       --no-cgroup          Disable cgroup setup (shared page-cache pool)
       --no-psi             Disable PSI sampling
       --no-bpftrace        Disable bpftrace memstall/iowait entry counts
+      --drop-once          Drop caches before phase 0 only (cache persists after)
+      --clat-log           fio write_lat_log for client1+client2 (default on)
+      --no-clat-log        Disable per-IO clat logs (no per-second p99 series)
+      --no-timeseries      Disable timeseries/ CSVs + memory.high watcher
+      --senpai             Run senpai.py on a tenant cgroup (see §14)
+      --senpai-script PATH Path to senpai.py       (default: ./senpai.py)
+      --senpai-client NAME Tenant to size          (default: client2_noisy)
+      --senpai-min-size N  memory.high floor       (default: 100M)
+      --senpai-max-size N  memory.high ceiling     (default: 2G)
+      --senpai-interval N  Probe interval seconds  (default: 6)
+      --senpai-pressure N  Stall budget in µs      (default: 10000)
   -m, --mode MODE          cached | direct | both  (default: both)
   -o, --output DIR         Results dir             (default: benchmark_results)
   -v, --verbose            Verbose logging (prints each fio command)
@@ -343,26 +385,30 @@ the checked-in defaults (`read` + `randread`, Mechanism 1 pairing):
 
 ```ini
 [client1_steady]                       ; Tenant A — the victim
-description = Hot-set sequential reader; report clat p99 (rate-limited SLO signal)
-file_size = 1G                         ; ~0.5x the 2G cap (fits in cache)
+description = Isolated victim baseline: read 512M once/phase then idle
+file_size = 512M                       ; ~0.25x the 2G cap (fits in cache)
+phase_0_pattern = randread
+phase_0_block_size = 4k
+phase_0_rate_iops = 50000              ; rate-limit keeps p99 an SLO signal
+phase_0_iodepth = 8
+phase_0_numjobs = 1
+phase_0_runtime = 60
+phase_0_ioengine = libaio
+; phases 1..3 repeat the same shape (contended window, then recovery)
+
+[client2_noisy]                       ; Tenant B — sequential reader (Mech 1 default)
+description = Isolated aggressor baseline: stream 32G, ramp 1k -> 73k -> 1k
+file_size = 32G                        ; ~16x the cap
 phase_0_pattern = read
 phase_0_block_size = 4k
-phase_0_rate_iops = 10000              ; rate-limit keeps p99 an SLO signal
-phase_0_iodepth = 1
+phase_0_rate_iops = 1024               ; quiet
+phase_0_iodepth = 8
 phase_0_numjobs = 1
 phase_0_runtime = 60
 phase_0_ioengine = libaio
 
-[client2_noisy]                       ; Tenant B — random read neighbor (Mech 1 default)
-description = Random buffered random reader (Mechanism 1)
-file_size = 8G                         ; ~4x the cap
-phase_0_pattern = randread
-phase_0_block_size = 4k
-phase_0_rate_iops = 80000
-phase_0_iodepth = 32
-phase_0_numjobs = 1
-phase_0_runtime = 60
-phase_0_ioengine = libaio
+phase_1_rate_iops = 73000              ; burst (rate_iops is PER JOB)
+phase_1_numjobs = 4
 ```
 
 Edit `phase_0_pattern`, `phase_0_block_size`, and related keys on `[client2_noisy]`
@@ -376,15 +422,38 @@ for Mechanism 1 (`read` / `randread`) vs Mechanism 2 (`randwrite`).
 
 ## 11. Interpreting the analysis output
 
-`./benchmark_analysis.py <dir>` prints four sections:
+`./benchmark_analysis.py <dir>` prints the per-phase sections:
 
 - **READ LATENCY** — per-JSON p99/p999 + IOPS/BW. Compare A's p99 across cases.
 - **WORKING SET REFAULTS** — per-phase refault delta per cgroup, pages + MiB.
   Bigger delta = more eviction churn inflicted.
-- **DIRTY-PAGE PRESSURE** — peak `nr_dirty`/`nr_writeback`/`pgpgin`/
-  `pgscan_kswapd` and per-cgroup `file_dirty` — Mechanism 2's fingerprint.
+- **MEMORY** — per-cgroup `memory.current` before/after each phase plus
+  `pgfault_delta` / `pgmajfault_delta`.
+- **MEMORY + IO UTILIZATION** — per phase: `memory.stat` `file` (page cache
+  held), Δ`file`, and `io.stat` `rios/s` + Δ`rios`.
 - **PSI** — one table: memory/io `some` stall **duration** (ms) plus bpftrace
   memstall / I/O-wait **entry** counts and total reads, per phase. Not miss rates.
+
+Per-second views live in two standalone scripts (they read `timeseries/`, write
+a CSV, and print the full table):
+
+```bash
+./report_io_utilization.py <dir> [mode] [-o PATH] [--no-write]
+./report_latency_timeseries.py <dir> [mode] [-o PATH] [--no-write]
+```
+
+- **`report_io_utilization.py`** → `timeseries/per_second_io_utilization.csv`
+  with `wall_time`, `phase`, `c1_p99_us`, `c2_p99_us`, `c1_mibps`/`c2_mibps`
+  (Δ`rbytes` → MiB/s; falls back to `rios × 4 KiB` on pre-`rbytes` runs),
+  `c1_rios`/`c2_rios`, `c1_file_mib`/`c2_file_mib`, `c1_io_us`/`c2_io_us`
+  (Δ `io_psi_some_total_us`).
+- **`report_latency_timeseries.py`** → `timeseries/per_second_latency_timeseries.csv`
+  with `wall_time`, `phase`, `c1_p99_us`, `c2_memory_high_bytes`
+  (forward-filled from the Senpai change log when present).
+
+`phase` comes from the memstat before/after wall-clock windows; seconds outside
+any phase (drop-caches, spawn, teardown) are labeled `gap`. All cumulative
+counters are reported as **per-second deltas**.
 
 **What the thesis predicts you'll see:**
 1. `client1_steady` alone → flat p99, ~100% cache hit.
@@ -407,6 +476,10 @@ for Mechanism 1 (`read` / `randread`) vs Mechanism 2 (`randwrite`).
 | Empty `psi_entries/` | Passed `--no-bpftrace`, or bpftrace/root/BTF unavailable. Check `psi_entries/*.err`. |
 | Empty `iostat/` | `sysstat` not installed (`apt-get install sysstat`). |
 | `drop_caches` warning | Needs root; run with `sudo`. |
+| `PermissionError` writing `per_second_*.csv` | The results dir was created by `sudo`. Run `sudo chown -R $USER results/<dir>` or pass `-o ~/out.csv`. |
+| `Permission denied: ./report_*.py` | Lost the exec bit on this host: `chmod +x report_*.py`, or run `python3 report_*.py`. |
+| No `rbytes` / `rios` columns | Results predate the 1 Hz `io.stat` sampler; re-run the benchmark. |
+| Missing per-second rows / `-` p99 | No latency sample that second (phase edges, aggregator flush, or no IO). |
 | p99 looks like saturation, not SLO | The victim must be rate-limited (`rate_iops`); an unlimited victim measures throughput, not an SLO tail. |
 | Refault delta ≈ 0 despite B thrashing | Victim using uniform random over a huge file — set `random_distribution = zipf:1.2` and size its file to ~0.5× cap. |
 
@@ -418,3 +491,154 @@ for Mechanism 1 (`read` / `randread`) vs Mechanism 2 (`randwrite`).
   build corresponds to that plan collapsed into a single `benchmark.c` +
   `benchmark_analysis.py` rather than the multi-file `src/*.c` layout it
   sketches; the config keys, workloads, telemetry, and experiment cases match.
+- This file — operational detail: Senpai, the 1 Hz timeseries, and the
+  per-second report scripts (§14).
+
+---
+
+## 14. Senpai and 1 Hz timeseries
+
+[Senpai](https://github.com/facebookincubator/senpai) is Facebook's automated
+memory-sizing tool. It drives a cgroup's `memory.high` using PSI until cold
+pages are reclaimed — useful for restricting Tenant B (`client2_noisy`) while
+watching whether Tenant A's latency improves.
+
+The harness records **1 Hz timeseries** by default (Linux + cgroups): per-tenant
+read latency percentiles, cgroup memory/PSI/`io.stat`, and `memory.high` change
+events when Senpai (or anything else) adjusts client2's limit.
+
+> **Platform:** cgroups, PSI, timeseries, and `--senpai` require **Linux
+> (cgroup v2)** and `sudo`. macOS is build-only.
+
+### senpai.py — do you need it?
+
+**Only if you use `--senpai`.** Without that flag you do not need `senpai.py`;
+run the benchmark normally, or start Senpai manually in a second terminal.
+
+To enable built-in Senpai, place `senpai.py` in the repo root (or pass
+`--senpai-script PATH`). One-time download:
+
+```bash
+curl -O https://raw.githubusercontent.com/facebookincubator/senpai/main/senpai.py
+```
+
+Alternatives: clone [facebookincubator/senpai](https://github.com/facebookincubator/senpai)
+and point `--senpai-script` at the file.
+
+If `--senpai` is set but the script is missing, the benchmark **still runs**;
+you'll see a warning and Senpai won't start.
+
+### Run dual with Senpai in one command
+
+```bash
+make
+mkdir -p results/senpai
+
+sudo ./benchmark -v --drop-once --senpai \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+
+./benchmark_analysis.py results/senpai
+./report_latency_timeseries.py results/senpai
+./report_io_utilization.py results/senpai
+```
+
+This starts the benchmark, forks `senpai.py` on **`client2_noisy`**'s cgroup in
+the background, and stops Senpai when the run finishes. No second terminal.
+
+Senpai stdout → `results/senpai/senpai/senpai_client2_noisy_cached.log`.
+
+### Senpai tuning flags
+
+Defaults match a shared 2G pool (`--senpai-max-size 2G`). Override as needed:
+
+```bash
+sudo ./benchmark -v --drop-once --senpai \
+  --senpai-script ./senpai.py \
+  --senpai-client client2_noisy \
+  --senpai-min-size 768M \
+  --senpai-max-size 2G \
+  --senpai-interval 6 \
+  --senpai-pressure 10000 \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+```
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--senpai` | off | Enable background Senpai on a tenant cgroup |
+| `--senpai-script` | `./senpai.py` | Path to senpai.py |
+| `--senpai-client` | `client2_noisy` | INI section / cgroup tenant to size |
+| `--senpai-min-size` | `100M` | Floor for `memory.high` |
+| `--senpai-max-size` | `2G` | Ceiling (match parent `memory.max`) |
+| `--senpai-interval` | `6` | Seconds between probe/backoff steps |
+| `--senpai-pressure` | `10000` | Allowed memory-stall μs before backoff |
+
+`--senpai` requires `--cgroup-config`.
+
+### Manual Senpai (without `--senpai`)
+
+```bash
+# Terminal 1
+sudo ./benchmark -v --drop-once \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai \
+  dual
+
+# Terminal 2 — after cgroup exists
+until [ -f /sys/fs/cgroup/clients/client2_noisy/memory.pressure ]; do sleep 0.5; done
+sudo python3 senpai.py /sys/fs/cgroup/clients/client2_noisy \
+  --min-size $((100<<20)) --max-size $((2<<30)) \
+  --interval 6 --pressure 10000 \
+  2>&1 | tee results/senpai/senpai_client2.log
+```
+
+The harness still records `memory.high` changes in `timeseries/` even when
+Senpai is started manually.
+
+### 1 Hz timeseries output (`timeseries/`)
+
+All CSVs use **`wall_time`** (unix seconds) for alignment.
+
+| File | Rate | Contents |
+|------|------|----------|
+| `client1_steady_latency_<mode>.csv` | 1 Hz | `p50_us`, `p95_us`, `p99_us`, `p999_us`, `iops` |
+| `client2_noisy_latency_<mode>.csv` | 1 Hz | same for Tenant B |
+| `client1_steady_<mode>.csv` | 1 Hz | `memory.current`, `file`, `workingset_refault_file`, memory/io PSI, **`rios`/`wios`/`rbytes`/`wbytes`** (cumulative) |
+| `client2_noisy_<mode>.csv` | 1 Hz | same + sampled `memory_high_bytes` |
+| `senpai_memory_high_<mode>.csv` | on change | `memory_high_bytes`, `previous_memory_high_bytes` |
+| `per_second_io_utilization.csv` | derived | `report_io_utilization.py`: phase, p99, Δ`rios`, Δ IO PSI, Δ`rbytes`→MiB/s, `file` MiB |
+| `per_second_latency_timeseries.csv` | derived | `report_latency_timeseries.py`: phase, c1 p99, c2 `memory.high` |
+
+Cumulative columns (`*_psi_some_total_us`, `rios`, `wios`, `rbytes`, `wbytes`)
+must be **differenced between consecutive rows** for per-second rates — that is
+what the report scripts do.
+
+Raw series (optional):
+
+```bash
+cat results/senpai/timeseries/client1_steady_latency_cached.csv
+cat results/senpai/timeseries/client2_noisy_latency_cached.csv
+cat results/senpai/timeseries/senpai_memory_high_cached.csv
+```
+
+Raw per-IO clat samples (large at 50k IOPS) land in `clat/`.
+
+Disable recording if needed:
+
+- `--no-timeseries` — skip all `timeseries/` CSVs and the `memory.high` watcher
+- `--no-clat-log` — skip client1/client2 fio clat logs (no per-second latency series)
+
+### Interpreting Senpai runs
+
+- **Stable `limit=` in the senpai log** under load ≈ B's working set at that
+  pressure target — not proof that A is fully protected.
+- Senpai only adjusts **`memory.high`** from **memory** PSI; it does not size
+  for **I/O** queueing or dirty writeback (Mechanism 2 can still hurt A's p99).
+- Compare A's phase-1 p99 / refaults against an unrestricted `dual` baseline in
+  another `-o` directory.
+- In the per-second table, watch for A's `c1_file_mib` falling while B's
+  `c2_mibps` is high — that is eviction in progress, usually just before
+  `c1_p99_us` degrades.

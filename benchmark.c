@@ -9,7 +9,7 @@
  *
  * This file drives fio, sets up cgroups, samples pressure/dirty-page state,
  * snapshots per-cgroup memory.stat + io.stat before/after each phase, and
- * records 1 Hz timeseries (client1 clat percentiles, cgroup memory/PSI,
+ * records 1 Hz timeseries (client1/client2 clat percentiles, cgroup memory/PSI,
  * senpai memory.high change events).
  *
  * Optional bpftrace debug: entry counts (psi_memstall_enter + sched_switch
@@ -109,7 +109,7 @@ static struct {
     bool        use_psi;
     bool        use_bpftrace;      /* debug: memstall/iowait entry counts (default on) */
     bool        drop_once;         /* drop page cache before phase 0 only, then let it persist */
-    bool        write_clat_log;    /* fio write_lat_log for client1_steady → 1 Hz p99 */
+    bool        write_clat_log;    /* fio write_lat_log for client1+client2 → 1 Hz p99 */
     bool        use_timeseries;    /* 1 Hz cgroup + clat + senpai memory.high logs */
     bool        use_senpai;          /* fork senpai.py on a tenant cgroup during run */
     const char *senpai_script;       /* path to senpai.py (default ./senpai.py) */
@@ -598,15 +598,18 @@ static long read_memory_high(const char *cgroup_name) {
     return atol(s);
 }
 
-/* Sum completed read IOs (rios) across all devices in cgroup io.stat.
- * Returns 0 if the file exists but lists no devices yet; -1 if unreadable. */
-static long read_iostat_rios(const char *cgroup_name) {
+/* Sum completed IO counters across all devices in cgroup io.stat.
+ * Sets outputs to 0 when the file exists but lists no devices;
+ * returns -1 if unreadable. Omitted out pointers are ignored. */
+static int read_iostat_totals(const char *cgroup_name,
+                              long *out_rios, long *out_wios,
+                              long *out_rbytes, long *out_wbytes) {
     if (!is_linux()) return -1;
     char p[MAX_CMD];
     snprintf(p, sizeof(p), "%s/%s/io.stat", CGROUP_ROOT, cgroup_name);
     FILE *f = fopen(p, "r");
     if (!f) return -1;
-    long total = 0;
+    long rios = 0, wios = 0, rbytes = 0, wbytes = 0;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         char *save = NULL;
@@ -614,11 +617,27 @@ static long read_iostat_rios(const char *cgroup_name) {
         if (!tok) continue;
         while ((tok = strtok_r(NULL, " \t\n", &save)) != NULL) {
             if (!strncmp(tok, "rios=", 5))
-                total += strtol(tok + 5, NULL, 10);
+                rios += strtol(tok + 5, NULL, 10);
+            else if (!strncmp(tok, "wios=", 5))
+                wios += strtol(tok + 5, NULL, 10);
+            else if (!strncmp(tok, "rbytes=", 7))
+                rbytes += strtol(tok + 7, NULL, 10);
+            else if (!strncmp(tok, "wbytes=", 7))
+                wbytes += strtol(tok + 7, NULL, 10);
         }
     }
     fclose(f);
-    return total;
+    if (out_rios) *out_rios = rios;
+    if (out_wios) *out_wios = wios;
+    if (out_rbytes) *out_rbytes = rbytes;
+    if (out_wbytes) *out_wbytes = wbytes;
+    return 0;
+}
+
+static long read_iostat_rios(const char *cgroup_name) {
+    long rios = -1;
+    return read_iostat_totals(cgroup_name, &rios, NULL, NULL, NULL) == 0
+           ? rios : -1;
 }
 
 /* Append a before/after memstat row to memstat/<client>_<mode>.csv
@@ -740,7 +759,7 @@ static long read_psi_total(const char *cgroup_name, const char *resource) {
  *   dirty/vmstat_<mode>.csv       : ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
  *   dirty/<cg>_<mode>_dirty.csv   : ts, file_dirty, file_writeback (per cgroup)
  *   psi/<cg>_<mode>.csv           : ts, wall_time, mem_some_total_us, io_some_total_us
- *   timeseries/<client>_<mode>.csv: 1 Hz cgroup memory/PSI (client2 includes memory.high)
+ *   timeseries/<client>_<mode>.csv: 1 Hz cgroup memory/PSI/io.stat (client2 includes memory.high)
  * Exits on SIGTERM/SIGINT.
  */
 static void run_sampler(const char *mode, char client_names[][MAX_STR],
@@ -785,11 +804,12 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
                 if (!strcmp(client_names[i], "client2_noisy"))
                     fprintf(tsf[i], "wall_time,memory_current_bytes,file_bytes,"
                             "memory_high_bytes,workingset_refault_file,"
-                            "mem_psi_some_total_us,io_psi_some_total_us\n");
+                            "mem_psi_some_total_us,io_psi_some_total_us,"
+                            "rios,wios,rbytes,wbytes\n");
                 else
                     fprintf(tsf[i], "wall_time,memory_current_bytes,file_bytes,"
                             "workingset_refault_file,mem_psi_some_total_us,"
-                            "io_psi_some_total_us\n");
+                            "io_psi_some_total_us,rios,wios,rbytes,wbytes\n");
             } else {
                 VLOG("could not open timeseries csv %s: %s", p, strerror(errno));
             }
@@ -831,13 +851,17 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
                 long memcur = read_cgroup_scalar(cgroup_names[i], "memory.current");
                 long file_b = read_memstat_field(cgroup_names[i], "file");
                 long refault = read_memstat_field(cgroup_names[i], "workingset_refault_file");
+                long rios = -1, wios = -1, rbytes = -1, wbytes = -1;
+                read_iostat_totals(cgroup_names[i], &rios, &wios, &rbytes, &wbytes);
                 if (!strcmp(client_names[i], "client2_noisy")) {
                     long mhigh = read_memory_high(cgroup_names[i]);
-                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
-                            wall, memcur, file_b, mhigh, refault, mem_psi, io_psi);
+                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                            wall, memcur, file_b, mhigh, refault, mem_psi, io_psi,
+                            rios, wios, rbytes, wbytes);
                 } else {
-                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld\n",
-                            wall, memcur, file_b, refault, mem_psi, io_psi);
+                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                            wall, memcur, file_b, refault, mem_psi, io_psi,
+                            rios, wios, rbytes, wbytes);
                 }
                 fflush(tsf[i]);
             }
@@ -872,10 +896,11 @@ static void stop_sampler(pid_t pid) {
 }
 
 /* ------------------------------------------------------------------ *
- * Client1 clat log tailer → 1 Hz p50/p95/p99/p99.9 + IOPS
+ * Per-client clat log tailer → 1 Hz p50/p95/p99/p99.9 + IOPS
+ * (client1_steady and client2_noisy when write_clat_log is on)
  * ------------------------------------------------------------------ */
 
-#define CLAT_MAX_SAMPLES 300000  /* per-second IO cap (50k IOPS × 60s headroom) */
+#define CLAT_MAX_SAMPLES 300000  /* per-second IO cap (drop samples above this) */
 
 typedef struct {
     long   sec;
@@ -909,14 +934,15 @@ static void clat_flush_bucket(FILE *out, ClatBucket *b) {
     b->n = 0;
 }
 
-static int find_newest_clat_log(const char *clat_dir, char *out, size_t n) {
+static int find_newest_clat_log(const char *clat_dir, const char *client,
+                                char *out, size_t n) {
     DIR *d = opendir(clat_dir);
     if (!d) return -1;
     time_t best_mtime = 0;
     char best[MAX_CMD] = "";
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        if (!strstr(de->d_name, "client1_steady") ||
+        if (!strstr(de->d_name, client) ||
             !strstr(de->d_name, "_clat.") || !strstr(de->d_name, ".log"))
             continue;
         char path[MAX_CMD];
@@ -943,15 +969,15 @@ static void clat_bucket_add(ClatBucket *b, long sec, double lat_us, FILE *out) {
     b->lats[b->n++] = lat_us;
 }
 
-static void run_clat_aggregator(const char *mode) {
+static void run_clat_aggregator(const char *mode, const char *client) {
     signal(SIGTERM, sampler_sig);
     signal(SIGINT,  sampler_sig);
 
     char clat_dir[MAX_CMD], ts_dir[MAX_CMD], out_path[MAX_CMD];
     ensure_subdir(opt.output_dir, "clat", clat_dir, sizeof(clat_dir));
     ensure_subdir(opt.output_dir, "timeseries", ts_dir, sizeof(ts_dir));
-    snprintf(out_path, sizeof(out_path), "%s/client1_steady_latency_%s.csv",
-             ts_dir, mode);
+    snprintf(out_path, sizeof(out_path), "%s/%s_latency_%s.csv",
+             ts_dir, client, mode);
 
     FILE *out = fopen(out_path, "w");
     if (!out) { _exit(1); }
@@ -964,7 +990,7 @@ static void run_clat_aggregator(const char *mode) {
 
     while (!sampler_stop) {
         char newest[MAX_CMD];
-        if (find_newest_clat_log(clat_dir, newest, sizeof(newest)) == 0) {
+        if (find_newest_clat_log(clat_dir, client, newest, sizeof(newest)) == 0) {
             if (strcmp(newest, cur_path) != 0) {
                 if (bucket.n > 0) clat_flush_bucket(out, &bucket);
                 bucket.sec = -1;
@@ -1010,12 +1036,13 @@ static void run_clat_aggregator(const char *mode) {
     _exit(0);
 }
 
-static pid_t start_clat_aggregator(const char *mode, bool client1_in_run) {
-    if (!is_linux() || !opt.write_clat_log || !opt.use_timeseries || !client1_in_run)
+static pid_t start_clat_aggregator(const char *mode, const char *client) {
+    if (!is_linux() || !opt.write_clat_log || !opt.use_timeseries || !client)
         return -1;
     pid_t pid = fork();
-    if (pid == 0) { run_clat_aggregator(mode); _exit(0); }
-    if (pid < 0) INFO("warning: fork clat aggregator: %s", strerror(errno));
+    if (pid == 0) { run_clat_aggregator(mode, client); _exit(0); }
+    if (pid < 0) INFO("warning: fork clat aggregator (%s): %s",
+                      client, strerror(errno));
     return pid;
 }
 
@@ -1374,15 +1401,18 @@ static void append(char *cmd, size_t cap, const char *fmt, ...) {
 
 /*
  * Build the fio command line for one client phase.
- * When clat logging is enabled for client1_steady, writes a .fio job file with
- * write_lat_log (portable; produces prefix_clat.<job>.log for the aggregator).
+ * When clat logging is enabled for client1_steady / client2_noisy, writes a
+ * .fio job file with write_lat_log (portable; produces prefix_clat.<job>.log
+ * for the aggregator).
  */
 static void build_fio_cmd(char *cmd, size_t cap, const ClientConfig *c,
                           const PhaseConfig *p, const char *test_file,
                           const char *json_out, const char *mode_str,
                           bool cached) {
     int phase = (int)(p - c->phases);
-    bool clat = opt.write_clat_log && !strcmp(c->name, "client1_steady");
+    bool clat = opt.write_clat_log &&
+                (!strcmp(c->name, "client1_steady") ||
+                 !strcmp(c->name, "client2_noisy"));
 
     if (clat) {
         char clat_dir[MAX_CMD], clat_prefix[MAX_CMD], job_path[MAX_CMD];
@@ -1596,10 +1626,15 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     pid_t iostat  = start_iostat(mode_str);
     pid_t bpftrace_pid = start_bpftrace(mode_str, bt_clients, cg_names, n_cg);
 
-    bool client1_in_run = false;
-    for (int i = 0; i < n_clients; i++)
+    bool client1_in_run = false, client2_in_run = false;
+    for (int i = 0; i < n_clients; i++) {
         if (!strcmp(client_names[i], "client1_steady")) client1_in_run = true;
-    pid_t clat_agg = start_clat_aggregator(mode_str, client1_in_run);
+        if (!strcmp(client_names[i], "client2_noisy")) client2_in_run = true;
+    }
+    pid_t clat_agg1 = client1_in_run
+        ? start_clat_aggregator(mode_str, "client1_steady") : -1;
+    pid_t clat_agg2 = client2_in_run
+        ? start_clat_aggregator(mode_str, "client2_noisy") : -1;
 
     const CgroupConfig *g2 = cgset ? cgroup_for_client(cgset, "client2_noisy") : NULL;
     pid_t senpai_watch = start_senpai_watcher(
@@ -1681,7 +1716,8 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     }
 
     stop_iostat(iostat);
-    stop_clat_aggregator(clat_agg);
+    stop_clat_aggregator(clat_agg1);
+    stop_clat_aggregator(clat_agg2);
     stop_senpai(senpai_pid);
     stop_senpai_watcher(senpai_watch);
     stop_sampler(sampler);
@@ -1732,8 +1768,8 @@ static void usage(const char *argv0) {
 "                           compatibility). Not a cache-miss metric.\n"
 "      --drop-once          Cached mode: drop_caches before phase 0 only; cache\n"
 "                           persists across later phases (default: drop every phase)\n"
-"      --clat-log           Write fio write_lat_log for client1_steady (default on)\n"
-"      --no-clat-log        Disable client1 per-IO clat logging\n"
+"      --clat-log           Write fio write_lat_log for client1+client2 (default on)\n"
+"      --no-clat-log        Disable per-IO clat logging (no 1 Hz p99 series)\n"
 "      --no-timeseries      Disable 1 Hz timeseries/ + senpai memory.high watcher\n"
 "      --senpai             Run senpai.py on client2_noisy cgroup in background\n"
 "      --senpai-script PATH Path to senpai.py (default: ./senpai.py)\n"
@@ -1756,8 +1792,8 @@ static void usage(const char *argv0) {
 "  * bpftrace entry counts are on by default; use --no-bpftrace to skip.\n"
 "    The benchmark still runs if bpftrace is not installed.\n"
 "  * 1 Hz timeseries (default) land in <output>/timeseries/:\n"
-"      client1_steady_latency_<mode>.csv — p50/p95/p99/p99.9 + IOPS\n"
-"      client1_steady_<mode>.csv / client2_noisy_<mode>.csv — cgroup memory+PSI\n"
+"      client1_steady_latency_<mode>.csv / client2_noisy_latency_<mode>.csv — p50–p99.9 + IOPS\n"
+"      client1_steady_<mode>.csv / client2_noisy_<mode>.csv — cgroup memory+PSI+io.stat (rios/wios/rbytes/wbytes)\n"
 "      senpai_memory_high_<mode>.csv — client2 memory.high on every change\n"
 "  * --senpai logs stdout to <output>/senpai/senpai_<client>_<mode>.log\n",
         argv0);
