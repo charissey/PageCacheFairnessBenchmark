@@ -48,7 +48,7 @@ PageCacheFairnessBenchmark/
 ├── senpai.py                      # Optional — only if using --senpai (see summary.md)
 ├── results/                       # Example / per-run results directories
 │   ├── *.json                     # Raw fio output (per client per phase)
-│   ├── clat/                      # Per-IO fio clat logs (client1, default on)
+│   ├── clat/                      # 1 s fio clat histograms (client1+2, default on)
 │   ├── timeseries/                # 1 Hz latency + cgroup + senpai CSVs
 │   ├── senpai/                    # senpai.py stdout when --senpai is used
 │   ├── iostat/                    # iostat -dx logs
@@ -282,12 +282,16 @@ churn between tenants.
   `psi_memstall_enter` and sched_switch-with-`in_iowait`, plus per-logical-read
   ratios in `psi_entries/`. **Not** cache miss rates and **not** stall duration.
 - **Memory + IO utilization** — per phase: `memory.stat` `file` (page cache
-  held) and `io.stat` `Δrios` / duration (completed device reads).
+  held), `target_file_resident_bytes` (mincore residency of the tenant's own
+  test file), and `io.stat` `Δrios` / duration (completed device reads).
+  `file` counts every page charged to the cgroup, harness files included, so
+  the `target` column is the one to compare against `memory.low` / `memory.min`;
+  the difference is measurement overhead, not working set.
 - **iostat** read/write latency & queue depth — writeback contention.
 - **IOPS / BW** — secondary throughput context.
 - `/proc/vmstat` `nr_dirty` / `nr_writeback` and per-cgroup `file_dirty` at 1s.
 - **1 Hz timeseries** (`timeseries/`, default on) — client1/client2 p50/p95/p99/p99.9 +
-  IOPS; per-tenant `memory.current`, `file`, refaults, PSI, **io.stat `rios`/`wios`/`rbytes`/`wbytes`**;
+  IOPS; per-tenant `memory.current`, `file`, `target_file_resident_bytes`, refaults, PSI, **io.stat `rios`/`wios`/`rbytes`/`wbytes`**;
   client2 `memory.high` samples + change log when Senpai runs.
 
 ## ⚙️ Configuration
@@ -378,13 +382,17 @@ Results are saved under the `-o` directory (e.g. `results/cached_dual/`):
   memstall / iowait entry counts (default; skip with `--no-bpftrace`)
 - **dirty**: `dirty/vmstat_<mode>.csv`, `dirty/<cg>_<mode>_dirty.csv`
 - **memstat**: `memstat/<client>_<mode>.csv` — before/after each phase with
-  `workingset_refault_file_delta`, `memory_current_*`, fault deltas
+  `workingset_refault_file_delta`, `memory_current_*`, fault deltas,
+  `file_bytes`, `target_file_resident_bytes`
 - **timeseries**: `timeseries/client{1,2}_*_latency_<mode>.csv` (1 Hz p50–p99.9
   + IOPS), `timeseries/client{1,2}_*.csv` (cgroup memory + PSI + io.stat),
   `timeseries/senpai_memory_high_<mode>.csv` (Senpai `memory.high` changes),
   `timeseries/per_second_io_utilization.csv` (from `report_io_utilization.py`)
 - **senpai**: `senpai/senpai_<client>_<mode>.log` — when `--senpai` is used
-- **clat**: `clat/` — raw fio per-IO latency logs for client1 + client2 (for timeseries)
+- **clat**: `clat/` — fio 1 s clat histograms for client1 + client2 (for timeseries).
+  Histograms, not per-IO samples: fio holds every sample in RAM and flushes it to
+  a log at job end, both charged to the tenant's cgroup, which inflated
+  `memory.stat:file` by hundreds of MiB inside the memory domain under test.
 
 ## 🛠 Troubleshooting
 
@@ -496,7 +504,8 @@ phase_0_ioengine = libaio
 
 Senpai-related flags: `--senpai`, `--senpai-script`, `--senpai-client`,
 `--senpai-min-size`, `--senpai-max-size`, `--senpai-interval`,
-`--senpai-pressure`. Timeseries: `--no-timeseries`, `--no-clat-log`.
+`--senpai-pressure`. Timeseries: `--no-timeseries`, `--no-clat-log`
+(`--clat-log` writes 1 s histograms, not per-IO samples).
 See [summary.md — Senpai and 1 Hz timeseries](summary.md#14-senpai-and-1-hz-timeseries).
 
 ## Repository Status
@@ -543,7 +552,7 @@ The harness is **implemented and runnable on Linux (cgroup v2)**.
 - **Per-cgroup dirty:** `dirty/<cgroup>_<mode>_dirty.csv`
 - **timeseries (default):** `timeseries/` — client1/client2 latency percentiles + cgroup
   memory/PSI/io.stat; `senpai_memory_high_<mode>.csv` on every client2 `memory.high` change
-- **clat (default for client1+client2):** `clat/` — fio `write_lat_log` for 1 Hz p99 aggregation
+- **clat (default for client1+client2):** `clat/` — fio `write_hist_log` (`log_hist_msec=1000`) for 1 Hz p99 aggregation
 - **senpai (optional):** `--senpai` → `senpai/senpai_<client>_<mode>.log`
 
 Requires `--cgroup-config` for per-tenant memstat/PSI/dirty.

@@ -21,7 +21,10 @@ BS = 4096  # fallback block size when rbytes column absent (fio bs=4k)
 
 HEADER = ["wall_time", "phase", "c1_p99_us", "c2_p99_us",
           "c1_mibps", "c2_mibps", "c1_rios", "c2_rios",
-          "c1_file_mib", "c2_file_mib", "c1_io_us", "c2_io_us"]
+          "c1_file_mib", "c2_file_mib",
+          "c1_target_mib", "c2_target_mib",
+          "c1_nr_cache_mib", "c2_nr_cache_mib",
+          "c1_io_us", "c2_io_us"]
 
 
 def load_csv(path):
@@ -146,6 +149,10 @@ def write_csv(rows_out, out_path):
                 csv_cell(row["c2_rios"]),
                 csv_cell(row["c1_file_mib"], 1),
                 csv_cell(row["c2_file_mib"], 1),
+                csv_cell(row["c1_target_mib"], 1),
+                csv_cell(row["c2_target_mib"], 1),
+                csv_cell(row["c1_nr_cache_mib"], 1),
+                csv_cell(row["c2_nr_cache_mib"], 1),
                 csv_cell(row["c1_io_us"]),
                 csv_cell(row["c2_io_us"]),
             ])
@@ -192,6 +199,11 @@ def print_column_legend(has_rbytes):
         "  c2_rios    client2 completed device reads that second (Δ io.stat rios)",
         "  c1_file    client1 page cache held (memory.stat file) in MiB",
         "  c2_file    client2 page cache held (memory.stat file) in MiB",
+        "  c1_tgt     client1 test-file residency (mincore) in MiB; file minus",
+        "             this is harness cache, not working set",
+        "  c2_tgt     client2 test-file residency (mincore) in MiB",
+        "  c1_nr_cache client1 test-file residency (cachestat nr_cache) in MiB",
+        "  c2_nr_cache client2 test-file residency (cachestat nr_cache) in MiB",
         "  c1_io_us   client1 IO stall that second (Δ io.pressure some total, µs)",
         "  c2_io_us   client2 IO stall that second (Δ io.pressure some total, µs)",
     ]
@@ -264,6 +276,16 @@ def main():
     c2_io = cumulative_deltas(c2_rows, "io_psi_some_total_us") if c2_rows else {}
     c1_file = levels(c1_rows, "file_bytes")
     c2_file = levels(c2_rows, "file_bytes") if c2_rows else {}
+    # target-file residency isolates workload cache from harness/log cache
+    has_target = "target_file_resident_bytes" in c1_rows[0]
+    c1_target = levels(c1_rows, "target_file_resident_bytes") if has_target else {}
+    c2_target = (levels(c2_rows, "target_file_resident_bytes")
+                 if (has_target and c2_rows) else {})
+    has_nr_cache = "target_file_nr_cache_bytes" in c1_rows[0]
+    c1_nr_cache = (levels(c1_rows, "target_file_nr_cache_bytes")
+                   if has_nr_cache else {})
+    c2_nr_cache = (levels(c2_rows, "target_file_nr_cache_bytes")
+                   if (has_nr_cache and c2_rows) else {})
 
     memstat = os.path.join(results_dir, "memstat", f"client1_steady_{mode}.csv")
     windows = phase_windows(memstat) if os.path.isfile(memstat) else {}
@@ -284,6 +306,10 @@ def main():
             "c2_rios": c2_rios.get(t),
             "c1_file_mib": to_mib(c1_file.get(t)),
             "c2_file_mib": to_mib(c2_file.get(t)),
+            "c1_target_mib": to_mib(c1_target.get(t)),
+            "c2_target_mib": to_mib(c2_target.get(t)),
+            "c1_nr_cache_mib": to_mib(c1_nr_cache.get(t)),
+            "c2_nr_cache_mib": to_mib(c2_nr_cache.get(t)),
             "c1_io_us": c1_io.get(t),
             "c2_io_us": c2_io.get(t),
         })
@@ -306,6 +332,8 @@ def main():
           f"{'c1_MBps':>8} {'c2_MBps':>8} "
           f"{'c1_rios':>8} {'c2_rios':>8} "
           f"{'c1_file':>8} {'c2_file':>8} "
+          f"{'c1_tgt':>8} {'c2_tgt':>8} "
+          f"{'c1_nc':>8} {'c2_nc':>8} "
           f"{'c1_io_us':>10} {'c2_io_us':>10}")
     for row in rows_out:
         t = row["wall_time"]
@@ -318,6 +346,10 @@ def main():
               f"{fmt(row['c2_rios'], 8)} "
               f"{fmt(row['c1_file_mib'], 8, 1)} "
               f"{fmt(row['c2_file_mib'], 8, 1)} "
+              f"{fmt(row['c1_target_mib'], 8, 1)} "
+              f"{fmt(row['c2_target_mib'], 8, 1)} "
+              f"{fmt(row['c1_nr_cache_mib'], 8, 1)} "
+              f"{fmt(row['c2_nr_cache_mib'], 8, 1)} "
               f"{fmt(row['c1_io_us'], 10)} "
               f"{fmt(row['c2_io_us'], 10)}")
 

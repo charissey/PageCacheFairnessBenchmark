@@ -9,7 +9,8 @@ Reads a results directory produced by ./benchmark and reports:
   * per-cgroup memory.current per phase (from memstat/), plus cgroup
     memory.stat page-fault deltas (pgfault_delta / pgmajfault_delta)
   * per-cgroup memory (memory.stat file) + IO (io.stat rios) utilization
-    per phase
+    per phase, alongside mincore and cachestat residency of the client's own
+    test file (memory.stat file also counts cache created by the harness itself)
   * PSI some-total stall duration + optional bpftrace entry counts
     per phase (one table; not miss rates)
 
@@ -456,13 +457,18 @@ def report_mem_io_util(results_dir):
 
     file     = memory.stat file at phase end (page-cache bytes)
     Δfile    = file_bytes_delta over the phase
+    target   = mincore residency of the client's own test file at phase end
+    nr_cache = cachestat(2) nr_cache residency of the same file (Linux 6.5+)
     rios/s   = rios_delta / duration (completed device reads)
     Δrios    = io.stat rios delta over the phase
     """
     print("\n## \U0001f4ca MEMORY + IO UTILIZATION (per phase)")
     print("=" * 50)
-    print("  file  = memory.stat file at phase end (page cache held).")
+    print("  file  = memory.stat file at phase end (all page cache charged).")
     print("  Δfile = change in file over the phase.")
+    print("  target = mincore residency of the test file only; file - target is")
+    print("           harness overhead (fio logs/json), not workload cache.")
+    print("  nr_cache = cachestat(2) residency of the same file (Linux 6.5+).")
     print("  rios/s = Δrios / duration (cgroup io.stat completed reads).")
 
     memstat_dir = os.path.join(results_dir, "memstat")
@@ -472,6 +478,7 @@ def report_mem_io_util(results_dir):
         return
 
     hdr = (f"  {'Client':<22} {'Ph':>3} {'file MiB':>10} {'Δfile MiB':>10} "
+           f"{'target MiB':>11} {'nr_cache MiB':>12} {'overhd MiB':>11} "
            f"{'rios/s':>12} {'Δrios':>12} {'dur s':>6}")
     print()
     print(hdr)
@@ -511,11 +518,18 @@ def report_mem_io_util(results_dir):
             rios_d = _csv_int(row, "rios_delta")
             rios_rate = (rios_d / duration) if (rios_d is not None and duration > 0) else None
 
+            target_b = _csv_int(row, "target_file_resident_bytes")
+            nr_cache_b = _csv_int(row, "target_file_nr_cache_bytes")
+            overhead = (file_b - target_b) if (file_b is not None
+                                              and target_b is not None) else None
+
             if file_b is None and file_d is None and rios_d is None:
                 continue
 
             print(f"  {client_mode:<22} {ph:>3} {_fmt_mib(file_b):>10} "
-                  f"{_fmt_delta_mib(file_d):>10} {_fmt_num(rios_rate):>12} "
+                  f"{_fmt_delta_mib(file_d):>10} {_fmt_mib(target_b):>11} "
+                  f"{_fmt_mib(nr_cache_b):>12} {_fmt_mib(overhead):>11} "
+                  f"{_fmt_num(rios_rate):>12} "
                   f"{_fmt_num(rios_d, 0):>12} {duration:>6}")
             any_row = True
 

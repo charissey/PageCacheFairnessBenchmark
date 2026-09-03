@@ -104,10 +104,21 @@ top-to-bottom:
 6. **iostat logger** — `start_iostat()` forks `iostat -dx 1` into
    `iostat/run_<mode>.iostat`.
 6b. **clat aggregators + Senpai watcher** — one forked child per tenant tails
-   fio's `write_lat_log` output in `clat/` and emits 1 Hz p50/p95/p99/p99.9 +
-   IOPS to `timeseries/<client>_latency_<mode>.csv`; a 200 ms watcher logs every
-   client2 `memory.high` change to `timeseries/senpai_memory_high_<mode>.csv`.
+   fio's `write_hist_log` output in `clat/` (1 s completion-latency histograms,
+   `log_hist_msec=1000`), sums the bins across that phase's jobs, and emits
+   1 Hz p50/p95/p99/p99.9 + IOPS to `timeseries/<client>_latency_<mode>.csv`;
+   a 200 ms watcher logs every client2 `memory.high` change to
+   `timeseries/senpai_memory_high_<mode>.csv`.
    Disable with `--no-clat-log` / `--no-timeseries`.
+
+   Histograms rather than per-IO samples are deliberate: fio buffers every
+   latency sample in anonymous memory and flushes it to a log file at job end,
+   and both are charged to the tenant's own cgroup. At 50k IOPS that added
+   hundreds of MiB to `memory.stat:file` — inside the very memory domain
+   `memory.low` / `memory.min` are meant to protect — and showed up as a jump
+   in cached bytes exactly when a phase ended. A 1 s histogram is ~1216–1856
+   bins/s instead of millions of records, so it still yields a true per-second
+   p99 without consuming the budget under test.
 7. **fio command builder** — `build_fio_cmd()` turns a `PhaseConfig` into an
    `fio` command line, including `--output-format=json+` so the JSON contains
    `clat_ns.percentile` (p99/p999).
@@ -159,7 +170,7 @@ benchmark_results/
 ├── psi_entries/probe_<mode>.bt     # generated bpftrace script
 ├── psi_entries/cgroup_ids_<mode>.txt
 ├── memstat/<client>_<mode>.csv     # phase, when, refault/memory.current/pgfault/rios/file + deltas
-├── clat/                           # fio write_lat_log per-IO samples + generated .fio jobs
+├── clat/                           # fio write_hist_log 1 s histograms + generated .fio jobs
 ├── timeseries/                     # 1 Hz latency + cgroup/io.stat CSVs (see §14)
 ├── senpai/senpai_<client>_<mode>.log  # only with --senpai
 └── dirty/
@@ -172,7 +183,8 @@ benchmark_results/
 | **p99 / p999 read latency (µs)** | The objective. Lower & flatter under interference = better isolation. | fio `clat_ns.percentile` |
 | **Per-second p99** | 1 Hz p50/p95/p99/p99.9 + IOPS per tenant, for aligning damage with phases. | `timeseries/<client>_latency_<mode>.csv` |
 | **`workingset_refault_file_delta`** | Pages a tenant evicted and had to re-fault per phase (× 4 KiB ≈ bytes re-read). Direct eviction-churn measure. | `memstat/` |
-| **`file` (page cache held)** | Per-cgroup page-cache residency; per phase and at 1 Hz. | `memstat/`, `timeseries/` |
+| **`file` (page cache held)** | Per-cgroup page-cache residency; per phase and at 1 Hz. Counts *all* cache charged to the tenant, harness files included. | `memstat/`, `timeseries/` |
+| **`target_file_resident_bytes`** | mincore residency of the tenant's own test file — the working set `memory.low`/`memory.min` is supposed to protect, free of harness overhead. `file - target` is that overhead. | `memstat/`, `timeseries/` |
 | **`io.stat` `rios`/`rbytes`** | Completed device reads and **actual bytes** → per-second MiB/s. | `memstat/`, `timeseries/` |
 | **PSI `some` stall (memory, io)** | Per-cgroup time stalled on memory / io (cumulative µs; diff for per-second). | `psi/`, `timeseries/` |
 | **PSI entry counts (debug)** | memstall / iowait entries per logical read (not misses). | `psi_entries/` |
@@ -358,8 +370,8 @@ read vs write B; plot B intensity (X) vs A p99 (Y).
       --no-psi             Disable PSI sampling
       --no-bpftrace        Disable bpftrace memstall/iowait entry counts
       --drop-once          Drop caches before phase 0 only (cache persists after)
-      --clat-log           fio write_lat_log for client1+client2 (default on)
-      --no-clat-log        Disable per-IO clat logs (no per-second p99 series)
+      --clat-log           1 s fio clat histograms for client1+client2 (default on)
+      --no-clat-log        Disable clat histogram logs (no per-second p99 series)
       --no-timeseries      Disable timeseries/ CSVs + memory.high watcher
       --senpai             Run senpai.py on a tenant cgroup (see §14)
       --senpai-script PATH Path to senpai.py       (default: ./senpai.py)
@@ -624,12 +636,13 @@ cat results/senpai/timeseries/client2_noisy_latency_cached.csv
 cat results/senpai/timeseries/senpai_memory_high_cached.csv
 ```
 
-Raw per-IO clat samples (large at 50k IOPS) land in `clat/`.
+Raw 1 s clat histograms land in `clat/` (small; see 6b for why these replaced
+per-IO sample logs).
 
 Disable recording if needed:
 
 - `--no-timeseries` — skip all `timeseries/` CSVs and the `memory.high` watcher
-- `--no-clat-log` — skip client1/client2 fio clat logs (no per-second latency series)
+- `--no-clat-log` — skip client1/client2 fio clat histogram logs (no per-second latency series)
 
 ### Interpreting Senpai runs
 

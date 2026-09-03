@@ -12,6 +12,14 @@
  * records 1 Hz timeseries (client1/client2 clat percentiles, cgroup memory/PSI,
  * senpai memory.high change events).
  *
+ * Measurement hygiene: memory.stat:file counts *all* page cache charged to the
+ * tenant, including files the harness itself writes (fio logs). The target
+ * test file's own residency is therefore measured separately via mincore(2)
+ * (target_file_resident_bytes) and cachestat(2) nr_cache
+ * (target_file_nr_cache_bytes, Linux 6.5+), and fio latency is logged as 1 s
+ * rather than per-IO samples, so logging does not consume the memory domain
+ * memory.low / memory.min are supposed to protect.
+ *
  * Optional bpftrace debug: entry counts (psi_memstall_enter + sched_switch
  *   in_iowait), on by default; disable with --no-bpftrace. Primary PSI metrics
  *   remain memory.pressure / io.pressure duration deltas; entry counts are
@@ -33,9 +41,14 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <time.h>
 #include <math.h>
+#include <limits.h>
+#include <stdint.h>
+#include <sys/syscall.h>
 
 #define MAX_PHASES        16
 #define MAX_CLIENTS       16
@@ -640,6 +653,146 @@ static long read_iostat_rios(const char *cgroup_name) {
            ? rios : -1;
 }
 
+/* ------------------------------------------------------------------ *
+ * Target-file page-cache residency (mincore + cachestat nr_cache)
+ * ------------------------------------------------------------------ */
+
+/* cachestat(2) — Linux 6.5+; no libc wrapper yet */
+#ifdef __linux__
+#ifndef __NR_cachestat
+#if defined(__x86_64__) || defined(__aarch64__) || \
+    (defined(__riscv) && __riscv_xlen == 64)
+#define __NR_cachestat 451
+#else
+#define __NR_cachestat -1
+#endif
+#endif
+
+typedef struct {
+    uint64_t off;
+    uint64_t len;
+} CachestatRange;
+
+typedef struct {
+    uint64_t nr_cache;
+    uint64_t nr_dirty;
+    uint64_t nr_writeback;
+    uint64_t nr_evicted;
+    uint64_t nr_recently_evicted;
+} CachestatInfo;
+
+/* 0 = untested, 1 = available, -1 = unavailable (kernel < 6.5 or ENOSYS) */
+static int g_cachestat_state;
+
+static bool cachestat_usable(void) {
+    if (g_cachestat_state != 0) return g_cachestat_state > 0;
+    if (!is_linux() || __NR_cachestat < 0) {
+        g_cachestat_state = -1;
+        return false;
+    }
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) { g_cachestat_state = -1; return false; }
+    CachestatRange range = {0, 0};
+    CachestatInfo cs = {0};
+    long r = syscall(__NR_cachestat, fd, &range, &cs, 0);
+    close(fd);
+    if (r == 0) { g_cachestat_state = 1; return true; }
+    if (errno == ENOSYS) { g_cachestat_state = -1; return false; }
+    /* other probe errors: still attempt on workload files */
+    g_cachestat_state = 1;
+    return true;
+}
+
+/*
+ * Resident page-cache bytes via cachestat(2) nr_cache (pages × page size).
+ * Same scope as mincore — one file only, no mmap, no cache disturbance.
+ * Returns -1 when unavailable (kernel < 6.5) or on error.
+ */
+static long file_nr_cache_bytes(const char *path) {
+    if (!is_linux() || !path || !*path || !cachestat_usable()) return -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    CachestatRange range = { .off = 0, .len = 0 }; /* len 0 -> entire file */
+    CachestatInfo cs = {0};
+    // Invokes Linux cachestat(2) syscall on the file descriptor with the test file
+    if (syscall(__NR_cachestat, fd, &range, &cs, 0) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+    // nr_cache is the number of pages in the cache
+    if (cs.nr_cache > (uint64_t)LONG_MAX / (uint64_t)page) return -1;
+    return (long)(cs.nr_cache * (uint64_t)page);
+}
+#else  /* !__linux__ */
+static long file_nr_cache_bytes(const char *path)
+{
+    (void)path;
+    return -1;
+}
+#endif /* __linux__ */
+
+/* mmap window per mincore() pass: bounds the status vector while keeping
+ * syscall count low for multi-GiB files (a 32G file is 32 passes) */
+#define MINCORE_WINDOW ((size_t)1 << 30)
+
+/*
+ * Resident page-cache bytes of one file, the way `fincore` measures it.
+ *
+ * Unlike memory.stat:file this counts only the workload's target file, so it
+ * is not inflated by fio logs, json output, or anything else the harness
+ * writes inside the tenant cgroup. mincore() reports residency without
+ * faulting pages in, and the mapping is never touched, so sampling neither
+ * populates the cache nor charges pages to the caller.
+ *
+ * Returns -1 if the file is missing/unreadable or mincore is unavailable.
+ */
+static long file_resident_bytes(const char *path) {
+    if (!is_linux() || !path || !*path) return -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -1; }
+
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) page = 4096;
+
+    unsigned char *vec = malloc(MINCORE_WINDOW / (size_t)page);
+    if (!vec) { close(fd); return -1; }
+
+    long resident_pages = 0;
+    bool ok = true;
+    for (off_t off = 0; off < st.st_size; off += (off_t)MINCORE_WINDOW) {
+        size_t remain = (size_t)(st.st_size - off);
+        size_t len = remain < MINCORE_WINDOW ? remain : MINCORE_WINDOW;
+
+        void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, off);
+        if (m == MAP_FAILED) { ok = false; break; }
+
+        /* mincore's vector is char * on macOS, unsigned char * on Linux */
+        if (mincore(m, len, (void *)vec) == 0) {
+            size_t pages = (len + (size_t)page - 1) / (size_t)page;
+            for (size_t i = 0; i < pages; i++)
+                if (vec[i] & 1) resident_pages++;
+        } else {
+            ok = false;
+        }
+        munmap(m, len);
+        if (!ok) break;
+    }
+
+    free(vec);
+    close(fd);
+    return ok ? resident_pages * page : -1;
+}
+
 /* Append a before/after memstat row to memstat/<client>_<mode>.csv
  *
  *   prev_refault : previous phase-"before" absolute refault (for per-phase delta)
@@ -654,7 +807,10 @@ static void record_memstat(const char *cgroup_name, const char *client,
                            long prev_pgfault, long *out_pgfault,
                            long prev_pgmajfault, long *out_pgmajfault,
                            long prev_rios, long *out_rios,
-                           long prev_file, long *out_file) {
+                           long prev_file, long *out_file,
+                           const char *target_file,
+                           long prev_resident, long *out_resident,
+                           long prev_nr_cache, long *out_nr_cache) {
     long refault = read_memstat_field(cgroup_name, "workingset_refault_file");
     if (out_refault) *out_refault = refault;
     long memcur = read_cgroup_scalar(cgroup_name, "memory.current");
@@ -669,6 +825,12 @@ static void record_memstat(const char *cgroup_name, const char *client,
     /* cgroup memory.stat file = page-cache bytes charged to this cgroup */
     long file_bytes = read_memstat_field(cgroup_name, "file");
     if (out_file) *out_file = file_bytes;
+
+    /* residency of the workload's own file only — excludes harness/log cache */
+    long resident = file_resident_bytes(target_file);
+    if (out_resident) *out_resident = resident;
+    long nr_cache = file_nr_cache_bytes(target_file);
+    if (out_nr_cache) *out_nr_cache = nr_cache;
 
     /* cgroup io.stat completed read IOs (summed across devices) */
     long rios = read_iostat_rios(cgroup_name);
@@ -686,7 +848,11 @@ static void record_memstat(const char *cgroup_name, const char *client,
                    "workingset_refault_file_delta,workingset_refault_file_total,"
                    "memory_current_bytes,memory_current_bytes_delta,"
                    "pgfault,pgfault_delta,pgmajfault,pgmajfault_delta,"
-                   "rios,rios_delta,file_bytes,file_bytes_delta\n");
+                   "rios,rios_delta,file_bytes,file_bytes_delta,"
+                   "target_file_resident_bytes,"
+                   "target_file_resident_bytes_delta,"
+                   "target_file_nr_cache_bytes,"
+                   "target_file_nr_cache_bytes_delta\n");
     bool is_after = when && !strcmp(when, "after");
     long delta = (is_after && prev_refault >= 0 && refault >= 0)
                      ? refault - prev_refault : -1;
@@ -703,10 +869,15 @@ static void record_memstat(const char *cgroup_name, const char *client,
                      ? rios - prev_rios : -1;
     long filedelta = (is_after && prev_file >= 0 && file_bytes >= 0)
                      ? file_bytes - prev_file : -1;
-    fprintf(f, "%d,%s,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+    long resdelta = (is_after && prev_resident >= 0 && resident >= 0)
+                     ? resident - prev_resident : -1;
+    long ncdelta = (is_after && prev_nr_cache >= 0 && nr_cache >= 0)
+                     ? nr_cache - prev_nr_cache : -1;
+    fprintf(f, "%d,%s,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,"
+               "%ld,%ld,%ld,%ld\n",
             phase, when, (long)time(NULL), refault, delta, total, memcur, memdelta,
             pgfault, pgfdelta, pgmajfault, pgmajdelta, rios, riosdelta,
-            file_bytes, filedelta);
+            file_bytes, filedelta, resident, resdelta, nr_cache, ncdelta);
     fclose(f);
 }
 
@@ -763,7 +934,8 @@ static long read_psi_total(const char *cgroup_name, const char *resource) {
  * Exits on SIGTERM/SIGINT.
  */
 static void run_sampler(const char *mode, char client_names[][MAX_STR],
-                        char cgroup_names[][MAX_STR], int n_cg) {
+                        char cgroup_names[][MAX_STR],
+                        char target_files[][MAX_STR], int n_cg) {
     signal(SIGTERM, sampler_sig);
     signal(SIGINT,  sampler_sig);
 
@@ -803,11 +975,13 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
             if (tsf[i]) {
                 if (!strcmp(client_names[i], "client2_noisy"))
                     fprintf(tsf[i], "wall_time,memory_current_bytes,file_bytes,"
+                            "target_file_resident_bytes,target_file_nr_cache_bytes,"
                             "memory_high_bytes,workingset_refault_file,"
                             "mem_psi_some_total_us,io_psi_some_total_us,"
                             "rios,wios,rbytes,wbytes\n");
                 else
                     fprintf(tsf[i], "wall_time,memory_current_bytes,file_bytes,"
+                            "target_file_resident_bytes,target_file_nr_cache_bytes,"
                             "workingset_refault_file,mem_psi_some_total_us,"
                             "io_psi_some_total_us,rios,wios,rbytes,wbytes\n");
             } else {
@@ -850,17 +1024,19 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
             if (tsf[i]) {
                 long memcur = read_cgroup_scalar(cgroup_names[i], "memory.current");
                 long file_b = read_memstat_field(cgroup_names[i], "file");
+                long resident = file_resident_bytes(target_files[i]);
+                long nr_cache = file_nr_cache_bytes(target_files[i]);
                 long refault = read_memstat_field(cgroup_names[i], "workingset_refault_file");
                 long rios = -1, wios = -1, rbytes = -1, wbytes = -1;
                 read_iostat_totals(cgroup_names[i], &rios, &wios, &rbytes, &wbytes);
                 if (!strcmp(client_names[i], "client2_noisy")) {
                     long mhigh = read_memory_high(cgroup_names[i]);
-                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
-                            wall, memcur, file_b, mhigh, refault, mem_psi, io_psi,
-                            rios, wios, rbytes, wbytes);
+                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                            wall, memcur, file_b, resident, nr_cache, mhigh, refault,
+                            mem_psi, io_psi, rios, wios, rbytes, wbytes);
                 } else {
-                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
-                            wall, memcur, file_b, refault, mem_psi, io_psi,
+                    fprintf(tsf[i], "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\n",
+                            wall, memcur, file_b, resident, nr_cache, refault, mem_psi, io_psi,
                             rios, wios, rbytes, wbytes);
                 }
                 fflush(tsf[i]);
@@ -881,10 +1057,14 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
 
 /* fork a child process to sample /proc/vmstat, memory.stat, and PSI */
 static pid_t start_sampler(const char *mode, char client_names[][MAX_STR],
-                           char cgroup_names[][MAX_STR], int n_cg) {
+                           char cgroup_names[][MAX_STR],
+                           char target_files[][MAX_STR], int n_cg) {
     if (!is_linux()) { VLOG("sampler skipped (not Linux)"); return -1; }
     pid_t pid = fork();
-    if (pid == 0) { run_sampler(mode, client_names, cgroup_names, n_cg); _exit(0); }
+    if (pid == 0) {
+        run_sampler(mode, client_names, cgroup_names, target_files, n_cg);
+        _exit(0);
+    }
     if (pid < 0) INFO("warning: fork sampler: %s", strerror(errno));
     return pid;
 }
@@ -900,73 +1080,114 @@ static void stop_sampler(pid_t pid) {
  * (client1_steady and client2_noisy when write_clat_log is on)
  * ------------------------------------------------------------------ */
 
-#define CLAT_MAX_SAMPLES 300000  /* per-second IO cap (drop samples above this) */
+/*
+ * fio's completion-latency histogram layout (stat.h): FIO_IO_U_PLAT_GROUP_NR
+ * groups of FIO_IO_U_PLAT_VAL buckets holding nanosecond values, logged with
+ * log_hist_coarseness=0 so bins are not merged.
+ *
+ * The group count is version-dependent (19 in older fio, 29 since ~fio 3.x),
+ * so the record's bin count is taken from the log itself and only the cap here
+ * is fixed. Bins past the cap are folded into the last one, which biases a
+ * percentile high rather than silently dropping the slowest samples.
+ */
+#define FIO_IO_U_PLAT_BITS      6
+#define FIO_IO_U_PLAT_VAL       (1u << FIO_IO_U_PLAT_BITS)
+#define FIO_IO_U_PLAT_GROUP_MAX 32
+#define FIO_IO_U_PLAT_NR        (FIO_IO_U_PLAT_GROUP_MAX * FIO_IO_U_PLAT_VAL)
+
+#define HIST_PENDING   16   /* seconds held open for late/interleaved job logs */
+#define HIST_MAX_FILES 32   /* one clat_hist log per fio job */
+
+/* Midpoint of histogram bucket idx, in nanoseconds (fio's plat_idx_to_val). */
+static double hist_bin_to_ns(unsigned int idx) {
+    if (idx < (FIO_IO_U_PLAT_VAL << 1))
+        return (double)idx;
+    unsigned int error_bits = (idx >> FIO_IO_U_PLAT_BITS) - 1;
+    double base = (double)(1ULL << (error_bits + FIO_IO_U_PLAT_BITS));
+    unsigned int k = idx % FIO_IO_U_PLAT_VAL;
+    return base + ((double)k + 0.5) * (double)(1u << error_bits);
+}
 
 typedef struct {
-    long   sec;
-    double lats[CLAT_MAX_SAMPLES];
-    size_t n;
-} ClatBucket;
+    long               sec;      /* -1 when the slot is free */
+    unsigned long long bins[FIO_IO_U_PLAT_NR];
+    unsigned long long total;
+} HistBucket;
 
-static int cmp_double(const void *a, const void *b) {
-    double da = *(const double *)a, db = *(const double *)b;
-    return (da > db) - (da < db);
-}
-
-static double clat_percentile(double *xs, size_t n, double p) {
-    if (n == 0) return -1.0;
-    size_t k = (size_t)round((p / 100.0) * (double)(n - 1));
-    if (k >= n) k = n - 1;
-    return xs[k];
-}
-
-static void clat_flush_bucket(FILE *out, ClatBucket *b) {
-    if (!out || b->n == 0) return;
-    qsort(b->lats, b->n, sizeof(double), cmp_double);
-    fprintf(out, "%ld,%.3f,%.3f,%.3f,%.3f,%zu\n",
-            b->sec,
-            clat_percentile(b->lats, b->n, 50.0),
-            clat_percentile(b->lats, b->n, 95.0),
-            clat_percentile(b->lats, b->n, 99.0),
-            clat_percentile(b->lats, b->n, 99.9),
-            b->n);
-    fflush(out);
-    b->n = 0;
-}
-
-static int find_newest_clat_log(const char *clat_dir, const char *client,
-                                char *out, size_t n) {
-    DIR *d = opendir(clat_dir);
-    if (!d) return -1;
-    time_t best_mtime = 0;
-    char best[MAX_CMD] = "";
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        if (!strstr(de->d_name, client) ||
-            !strstr(de->d_name, "_clat.") || !strstr(de->d_name, ".log"))
-            continue;
-        char path[MAX_CMD];
-        snprintf(path, sizeof(path), "%s/%s", clat_dir, de->d_name);
-        struct stat st;
-        if (stat(path, &st) == 0 && st.st_mtime >= best_mtime) {
-            best_mtime = st.st_mtime;
-            snprintf(best, sizeof(best), "%s", path);
-        }
+/* Interpolation-free percentile: the bucket containing the target rank. */
+static double hist_percentile_us(const HistBucket *b, double p) {
+    if (b->total == 0) return -1.0;
+    double target = (p / 100.0) * (double)b->total;
+    unsigned long long cum = 0;
+    for (unsigned int i = 0; i < FIO_IO_U_PLAT_NR; i++) {
+        cum += b->bins[i];
+        if ((double)cum >= target) return hist_bin_to_ns(i) / 1000.0;
     }
-    closedir(d);
-    if (!best[0]) return -1;
-    snprintf(out, n, "%s", best);
-    return 0;
+    return hist_bin_to_ns(FIO_IO_U_PLAT_NR - 1) / 1000.0;
 }
 
-static void clat_bucket_add(ClatBucket *b, long sec, double lat_us, FILE *out) {
-    if (b->sec >= 0 && sec != b->sec) {
-        clat_flush_bucket(out, b);
-        b->sec = sec;
+static void hist_flush(FILE *out, HistBucket *b) {
+    if (out && b->total > 0)
+        fprintf(out, "%ld,%.3f,%.3f,%.3f,%.3f,%llu\n",
+                b->sec,
+                hist_percentile_us(b, 50.0),
+                hist_percentile_us(b, 95.0),
+                hist_percentile_us(b, 99.0),
+                hist_percentile_us(b, 99.9),
+                b->total);
+    b->sec = -1;
+    b->total = 0;
+    memset(b->bins, 0, sizeof(b->bins));
+}
+
+/* Slot for sec, evicting the oldest bucket if the table is full. */
+static HistBucket *hist_slot(HistBucket *tab, long sec, FILE *out) {
+    HistBucket *free_slot = NULL, *oldest = &tab[0];
+    for (int i = 0; i < HIST_PENDING; i++) {
+        if (tab[i].sec == sec) return &tab[i];
+        if (tab[i].sec < 0) { if (!free_slot) free_slot = &tab[i]; }
+        else if (oldest->sec < 0 || tab[i].sec < oldest->sec) oldest = &tab[i];
     }
-    if (b->sec < 0) b->sec = sec;
-    if (b->n >= CLAT_MAX_SAMPLES) return;
-    b->lats[b->n++] = lat_us;
+    if (!free_slot) { hist_flush(out, oldest); free_slot = oldest; }
+    free_slot->sec = sec;
+    return free_slot;
+}
+
+/* Emit every bucket older than cutoff, oldest first. */
+static void hist_flush_before(FILE *out, HistBucket *tab, long cutoff) {
+    for (;;) {
+        HistBucket *oldest = NULL;
+        for (int i = 0; i < HIST_PENDING; i++)
+            if (tab[i].sec >= 0 && tab[i].sec < cutoff &&
+                (!oldest || tab[i].sec < oldest->sec))
+                oldest = &tab[i];
+        if (!oldest) return;
+        hist_flush(out, oldest);
+    }
+}
+
+/*
+ * Each line is "time_ms, direction, block_size, bin0, ..., bin1215" and holds
+ * the histogram for that interval only, so bins from every job's log can be
+ * summed per second to get one true p99 for the client.
+ */
+static void hist_parse_line(char *line, HistBucket *tab, FILE *out) {
+    char *save = NULL;
+    char *tok = strtok_r(line, ",", &save);
+    if (!tok) return;
+    long t_ms = atol(tok);
+    if (t_ms <= 0) return;
+    if (!strtok_r(NULL, ",", &save)) return;   /* direction */
+    if (!strtok_r(NULL, ",", &save)) return;   /* block size */
+
+    HistBucket *b = hist_slot(tab, t_ms / 1000, out);
+    unsigned int i = 0;
+    while ((tok = strtok_r(NULL, ",", &save)) != NULL) {
+        unsigned long long c = strtoull(tok, NULL, 10);
+        b->bins[i < FIO_IO_U_PLAT_NR ? i : FIO_IO_U_PLAT_NR - 1] += c;
+        b->total += c;
+        i++;
+    }
 }
 
 static void run_clat_aggregator(const char *mode, const char *client) {
@@ -983,55 +1204,59 @@ static void run_clat_aggregator(const char *mode, const char *client) {
     if (!out) { _exit(1); }
     fprintf(out, "wall_time,p50_us,p95_us,p99_us,p999_us,iops\n");
 
-    char cur_path[MAX_CMD] = "";
-    FILE *cur_fp = NULL;
-    long cur_off = 0;
-    ClatBucket bucket = { .sec = -1, .n = 0 };
+    static char tracked[HIST_MAX_FILES][MAX_CMD];
+    static long  offsets[HIST_MAX_FILES];
+    static char  line[256 * 1024];  /* one record = every latency bin */
+    int n_tracked = 0;
+
+    static HistBucket pending[HIST_PENDING];
+    for (int i = 0; i < HIST_PENDING; i++) pending[i].sec = -1;
 
     while (!sampler_stop) {
-        char newest[MAX_CMD];
-        if (find_newest_clat_log(clat_dir, client, newest, sizeof(newest)) == 0) {
-            if (strcmp(newest, cur_path) != 0) {
-                if (bucket.n > 0) clat_flush_bucket(out, &bucket);
-                bucket.sec = -1;
-                if (cur_fp) fclose(cur_fp);
-                snprintf(cur_path, sizeof(cur_path), "%s", newest);
-                cur_fp = fopen(cur_path, "r");
-                cur_off = 0;
+        /* pick up logs as fio creates them (one per job, one set per phase) */
+        DIR *d = opendir(clat_dir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL && n_tracked < HIST_MAX_FILES) {
+                if (!strstr(de->d_name, client) ||
+                    !strstr(de->d_name, "_clat_hist.") ||
+                    !strstr(de->d_name, ".log"))
+                    continue;
+                char path[MAX_CMD];
+                snprintf(path, sizeof(path), "%s/%s", clat_dir, de->d_name);
+                bool known = false;
+                for (int i = 0; i < n_tracked; i++)
+                    if (!strcmp(tracked[i], path)) { known = true; break; }
+                if (known) continue;
+                snprintf(tracked[n_tracked], MAX_CMD, "%s", path);
+                offsets[n_tracked] = 0;
+                n_tracked++;
             }
+            closedir(d);
         }
 
-        if (cur_fp) {
-            fseek(cur_fp, cur_off, SEEK_SET);
-            char line[512];
-            while (fgets(line, sizeof(line), cur_fp)) {
-                cur_off = ftell(cur_fp);
-                if (line[0] == 'f' || line[0] == '\n') continue;
-                char *nl = strchr(line, '\n');
-                if (nl) *nl = '\0';
-                char *p1 = strchr(line, ',');
-                if (!p1) continue;
-                *p1 = '\0';
-                char *p2 = strchr(p1 + 1, ',');
-                if (!p2) continue;
-                *p2 = '\0';
-                long t_ms = atol(line);
-                double lat_us = atof(p1 + 1) / 1000.0; /* fio clat log is nsec */
-                long sec = t_ms / 1000;
-                clat_bucket_add(&bucket, sec, lat_us, out);
+        for (int i = 0; i < n_tracked; i++) {
+            FILE *fp = fopen(tracked[i], "r");
+            if (!fp) continue;
+            if (fseek(fp, offsets[i], SEEK_SET) == 0) {
+                while (fgets(line, sizeof(line), fp)) {
+                    /* skip a record truncated by fio's in-progress write */
+                    if (!strchr(line, '\n')) break;
+                    offsets[i] = ftell(fp);
+                    hist_parse_line(line, pending, out);
+                }
             }
+            fclose(fp);
         }
 
-        /* flush completed seconds (strictly before current wall second) */
-        long now = (long)time(NULL);
-        if (bucket.sec >= 0 && bucket.sec < now - 1)
-            clat_flush_bucket(out, &bucket);
+        /* a second is complete once fio has had time to write its record */
+        hist_flush_before(out, pending, (long)time(NULL) - 2);
+        fflush(out);
 
         sleep(SAMPLE_INTERVAL_S);
     }
 
-    if (bucket.n > 0) clat_flush_bucket(out, &bucket);
-    if (cur_fp) fclose(cur_fp);
+    hist_flush_before(out, pending, LONG_MAX);
     fclose(out);
     _exit(0);
 }
@@ -1454,7 +1679,14 @@ static void build_fio_cmd(char *cmd, size_t cap, const ClientConfig *c,
                 fprintf(jf, "random_distribution=%s\n", p->random_distribution);
             if (p->fdatasync > 0) fprintf(jf, "fdatasync=%d\n", p->fdatasync);
             if (p->fsync > 0) fprintf(jf, "fsync=%d\n", p->fsync);
-            fprintf(jf, "write_lat_log=%s\n", clat_prefix);
+            /* 1 s histograms, not per-IO samples: fio buffers every sample in
+             * anonymous memory and flushes it to a log file at job end, and
+             * both are charged to this client's cgroup. At ~1216 bins/s the
+             * histogram is negligible next to the working set, so
+             * memory.stat:file stays a measure of the workload's own cache. */
+            fprintf(jf, "write_hist_log=%s\n", clat_prefix);
+            fprintf(jf, "log_hist_msec=1000\n");
+            fprintf(jf, "log_hist_coarseness=0\n");
             fprintf(jf, "log_unix_epoch=1\n");
             fclose(jf);
 
@@ -1598,6 +1830,7 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     /* collect cgroup names (+ client labels) for the sampler / bpftrace */
     char cg_names[MAX_CGROUPS][MAX_STR];
     char bt_clients[MAX_CGROUPS][MAX_STR];
+    char cg_target_files[MAX_CGROUPS][MAX_STR];
     int n_cg = 0;
     if (opt.use_cgroups && cgset) {
         for (int i = 0; i < n_clients && n_cg < MAX_CGROUPS; i++) {
@@ -1605,6 +1838,9 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
             if (!g) continue;
             snprintf(cg_names[n_cg], MAX_STR, "%s", g->cgroup_name);
             snprintf(bt_clients[n_cg], MAX_STR, "%s", client_names[i]);
+            ClientConfig *tc = find_client(cfg, client_names[i]);
+            cg_target_files[n_cg][0] = '\0';
+            if (tc) test_file_for(tc, cg_target_files[n_cg], MAX_STR);
             n_cg++;
         }
     }
@@ -1622,7 +1858,8 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
         if (c) ensure_test_file(c);
     }
 
-    pid_t sampler = start_sampler(mode_str, bt_clients, cg_names, n_cg);
+    pid_t sampler = start_sampler(mode_str, bt_clients, cg_names,
+                                  cg_target_files, n_cg);
     pid_t iostat  = start_iostat(mode_str);
     pid_t bpftrace_pid = start_bpftrace(mode_str, bt_clients, cg_names, n_cg);
 
@@ -1670,6 +1907,9 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
         long prev_pgmajfault[MAX_CLIENTS];
         long prev_rios[MAX_CLIENTS];
         long prev_file[MAX_CLIENTS];
+        long prev_resident[MAX_CLIENTS];
+        long prev_nr_cache[MAX_CLIENTS];
+        char tgt_file[MAX_CLIENTS][MAX_STR];
         for (int i = 0; i < n_clients; i++) {
             prev_refault[i] = -1;
             prev_memcur[i] = -1;
@@ -1677,12 +1917,18 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
             prev_pgmajfault[i] = -1;
             prev_rios[i] = -1;
             prev_file[i] = -1;
+            prev_resident[i] = -1;
+            prev_nr_cache[i] = -1;
+            tgt_file[i][0] = '\0';
+            ClientConfig *tc = find_client(cfg, client_names[i]);
+            if (tc) test_file_for(tc, tgt_file[i], MAX_STR);
             const CgroupConfig *g = cgset ? cgroup_for_client(cgset, client_names[i]) : NULL;
             if (!g) continue;
             record_memstat(g->cgroup_name, client_names[i], mode_str, ph, "before",
                            -1, &prev_refault[i], -1, &prev_memcur[i], base_refault[i],
                            -1, &prev_pgfault[i], -1, &prev_pgmajfault[i],
-                           -1, &prev_rios[i], -1, &prev_file[i]);
+                           -1, &prev_rios[i], -1, &prev_file[i],
+                           tgt_file[i], -1, &prev_resident[i], -1, &prev_nr_cache[i]);
         }
 
         /* timed measurement: spawn all clients' phase-ph concurrently */
@@ -1711,7 +1957,9 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
             record_memstat(g->cgroup_name, client_names[i], mode_str, ph, "after",
                            prev_refault[i], NULL, prev_memcur[i], NULL, base_refault[i],
                            prev_pgfault[i], NULL, prev_pgmajfault[i], NULL,
-                           prev_rios[i], NULL, prev_file[i], NULL);
+                           prev_rios[i], NULL, prev_file[i], NULL,
+                           tgt_file[i], prev_resident[i], NULL,
+                           prev_nr_cache[i], NULL);
         }
     }
 
@@ -1768,8 +2016,8 @@ static void usage(const char *argv0) {
 "                           compatibility). Not a cache-miss metric.\n"
 "      --drop-once          Cached mode: drop_caches before phase 0 only; cache\n"
 "                           persists across later phases (default: drop every phase)\n"
-"      --clat-log           Write fio write_lat_log for client1+client2 (default on)\n"
-"      --no-clat-log        Disable per-IO clat logging (no 1 Hz p99 series)\n"
+"      --clat-log           1 s fio clat histograms for client1+client2 (default on)\n"
+"      --no-clat-log        Disable clat histogram logging (no 1 Hz p99 series)\n"
 "      --no-timeseries      Disable 1 Hz timeseries/ + senpai memory.high watcher\n"
 "      --senpai             Run senpai.py on client2_noisy cgroup in background\n"
 "      --senpai-script PATH Path to senpai.py (default: ./senpai.py)\n"
