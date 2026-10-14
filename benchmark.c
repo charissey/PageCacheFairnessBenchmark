@@ -124,13 +124,17 @@ static struct {
     bool        drop_once;         /* drop page cache before phase 0 only, then let it persist */
     bool        write_clat_log;    /* fio write_lat_log for client1+client2 → 1 Hz p99 */
     bool        use_timeseries;    /* 1 Hz cgroup + clat + senpai memory.high logs */
-    bool        use_senpai;          /* fork senpai.py on a tenant cgroup during run */
+    bool        use_senpai;          /* fork senpai.py after phase 0 (warmup) */
     const char *senpai_script;       /* path to senpai.py (default ./senpai.py) */
-    const char *senpai_client;       /* ini section / cgroup client (default client2_noisy) */
-    long        senpai_min_size;     /* bytes — senpai --min-size */
-    long        senpai_max_size;     /* bytes — senpai --max-size */
+    const char *senpai_client;       /* Client2: memory.high from PSI (default client2_noisy) */
+    const char *senpai_victim;       /* Client1: memory.low from p99 (default client1_steady) */
+    long        senpai_min_size;     /* bytes — senpai --min-size (Client2 high) */
+    long        senpai_max_size;     /* bytes — senpai --max-size (Client2 high) */
     int         senpai_interval;
     int         senpai_pressure;
+    double      senpai_p99_target;   /* Client1 p99 SLO in µs (default 3.0) */
+    long        senpai_low_min_size; /* Client1 memory.low floor */
+    long        senpai_low_max_size; /* Client1 memory.low ceiling */
 } opt = {
     .config_path        = "fairness_configs.ini",
     .cgroup_config_path = NULL,
@@ -146,10 +150,14 @@ static struct {
     .use_senpai         = false,
     .senpai_script      = "./senpai.py",
     .senpai_client      = "client2_noisy",
+    .senpai_victim      = "client1_steady",
     .senpai_min_size    = 100L << 20,
     .senpai_max_size    = 2L << 30,
     .senpai_interval    = 6,
     .senpai_pressure    = 10000,
+    .senpai_p99_target  = 3.0,
+    .senpai_low_min_size = 0,
+    .senpai_low_max_size = 2L << 30,
 };
 
 #define VLOG(...) do { if (opt.verbose) { fprintf(stderr, "[v] " __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -684,16 +692,26 @@ typedef struct {
 /* 0 = untested, 1 = available, -1 = unavailable (kernel < 6.5 or ENOSYS) */
 static int g_cachestat_state;
 
+/*
+ * Check if cachestat(2) is available.
+ * Since cachestat(2) is a syscall and a properties of the running kernel
+ * rather than the test file, we need to check if it is available by opening
+ * the executable file. Actual cachestat measurements are in file_nr_cache_bytes().
+ * Returns true if available, false otherwise.
+ */
 static bool cachestat_usable(void) {
     if (g_cachestat_state != 0) return g_cachestat_state > 0;
     if (!is_linux() || __NR_cachestat < 0) {
         g_cachestat_state = -1;
         return false;
     }
+    // Open the executable file for the benchmark to check that kernel has cachestat(2) syscall
     int fd = open("/proc/self/exe", O_RDONLY);
     if (fd < 0) { g_cachestat_state = -1; return false; }
     CachestatRange range = {0, 0};
     CachestatInfo cs = {0};
+    // During the test, the kernel will be inspecting the benchmark executable file just
+    // to cache whether the syscall is available or not.
     long r = syscall(__NR_cachestat, fd, &range, &cs, 0);
     close(fd);
     if (r == 0) { g_cachestat_state = 1; return true; }
@@ -711,20 +729,23 @@ static bool cachestat_usable(void) {
 static long file_nr_cache_bytes(const char *path) {
     if (!is_linux() || !path || !*path || !cachestat_usable()) return -1;
 
+    // Open the test file for reading
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
 
     CachestatRange range = { .off = 0, .len = 0 }; /* len 0 -> entire file */
     CachestatInfo cs = {0};
     // Invokes Linux cachestat(2) syscall on the file descriptor with the test file
+    // Results stored in cs
     if (syscall(__NR_cachestat, fd, &range, &cs, 0) != 0) {
         close(fd);
         return -1;
     }
     close(fd);
 
+    // Get page size in bytes
     long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0) page = 4096;
+    if (page <= 0) page = 4096; // Default page size is 4096 bytes
     // nr_cache is the number of pages in the cache
     if (cs.nr_cache > (uint64_t)LONG_MAX / (uint64_t)page) return -1;
     return (long)(cs.nr_cache * (uint64_t)page);
@@ -732,6 +753,7 @@ static long file_nr_cache_bytes(const char *path) {
 #else  /* !__linux__ */
 static long file_nr_cache_bytes(const char *path)
 {
+    // Error when cachestat is not supported (non-Linux systems)
     (void)path;
     return -1;
 }
@@ -748,22 +770,27 @@ static long file_nr_cache_bytes(const char *path)
  * is not inflated by fio logs, json output, or anything else the harness
  * writes inside the tenant cgroup. mincore() reports residency without
  * faulting pages in, and the mapping is never touched, so sampling neither
- * populates the cache nor charges pages to the caller.
+ * populates the cache nor charges pages to the caller. May impose overhead
+ * due to at least six syscalls per file (open, fstat, mmap, mincore, munmap, close).
  *
  * Returns -1 if the file is missing/unreadable or mincore is unavailable.
  */
 static long file_resident_bytes(const char *path) {
     if (!is_linux() || !path || !*path) return -1;
 
+    // open target file for reading
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
 
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return -1; }
 
+    // Get page size
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) page = 4096;
 
+    // Bound the status vector while keeping
+    // syscall count low for multi-GiB files (in 1 GiB chunks for large files)
     unsigned char *vec = malloc(MINCORE_WINDOW / (size_t)page);
     if (!vec) { close(fd); return -1; }
 
@@ -773,10 +800,14 @@ static long file_resident_bytes(const char *path) {
         size_t remain = (size_t)(st.st_size - off);
         size_t len = remain < MINCORE_WINDOW ? remain : MINCORE_WINDOW;
 
+        // Create a virtual address range of the pages in the file
         void *m = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, off);
         if (m == MAP_FAILED) { ok = false; break; }
 
         /* mincore's vector is char * on macOS, unsigned char * on Linux */
+        // mincore() takes in the mapping, and the kernel consults its virtual
+        // memory and page cache structures to determine wheter a page is resident
+        // and writes results into a vector with resident bits set for each page
         if (mincore(m, len, (void *)vec) == 0) {
             size_t pages = (len + (size_t)page - 1) / (size_t)page;
             for (size_t i = 0; i < pages; i++)
@@ -784,6 +815,7 @@ static long file_resident_bytes(const char *path) {
         } else {
             ok = false;
         }
+        // Unmap the virtual address range
         munmap(m, len);
         if (!ok) break;
     }
@@ -925,6 +957,37 @@ static long read_psi_total(const char *cgroup_name, const char *resource) {
     return total;
 }
 
+/* Overwrite a one-line live sample file (wall_time,value) for Senpai. Atomic via rename. */
+static void write_live_sample(const char *path, long sec, const char *value) {
+    if (!path || !*path || !value) return;
+    char tmp[MAX_CMD];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%ld,%s\n", sec, value);
+    fclose(f);
+    if (rename(tmp, path) != 0)
+        unlink(tmp);
+}
+
+static void write_live_p99(const char *path, long sec, double p99_us) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.3f", p99_us);
+    write_live_sample(path, sec, buf);
+}
+
+static void write_live_bytes(const char *path, long sec, long bytes) {
+    if (bytes < 0) return;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%ld", bytes);
+    write_live_sample(path, sec, buf);
+}
+
+/* <ts_dir>/<client>_nr_cache.live — Senpai's per-tenant target-file cache status updated every interval. */
+static void live_nr_cache_path(char *out, size_t n, const char *ts_dir, const char *client) {
+    snprintf(out, n, "%s/%s_nr_cache.live", ts_dir, client);
+}
+
 /*
  * Runs in a forked child. Every SAMPLE_INTERVAL_S seconds appends:
  *   dirty/vmstat_<mode>.csv       : ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
@@ -939,7 +1002,7 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
     signal(SIGTERM, sampler_sig);
     signal(SIGINT,  sampler_sig);
 
-    char psi_dir[MAX_CMD], dirty_dir[MAX_CMD], ts_dir[MAX_CMD];
+    char psi_dir[MAX_CMD], dirty_dir[MAX_CMD], ts_dir[MAX_CMD] = "";
     ensure_subdir(opt.output_dir, "psi",   psi_dir,   sizeof(psi_dir));
     ensure_subdir(opt.output_dir, "dirty", dirty_dir, sizeof(dirty_dir));
     if (opt.use_timeseries)
@@ -1039,6 +1102,11 @@ static void run_sampler(const char *mode, char client_names[][MAX_STR],
                             wall, memcur, file_b, resident, nr_cache, refault, mem_psi, io_psi,
                             rios, wios, rbytes, wbytes);
                 }
+                /* cachestat needs Linux 6.5+; mincore residency covers older kernels */
+                char live_path[MAX_CMD];
+                live_nr_cache_path(live_path, sizeof(live_path), ts_dir, client_names[i]);
+                // If avaliable, use nr_cache to track cache usage
+                write_live_bytes(live_path, wall, nr_cache >= 0 ? nr_cache : resident);
                 fflush(tsf[i]);
             }
             if (psf[i]) fflush(psf[i]);
@@ -1126,35 +1194,40 @@ static double hist_percentile_us(const HistBucket *b, double p) {
     return hist_bin_to_ns(FIO_IO_U_PLAT_NR - 1) / 1000.0;
 }
 
-static void hist_flush(FILE *out, HistBucket *b) {
-    if (out && b->total > 0)
+static void hist_flush(FILE *out, HistBucket *b, const char *live_p99_path) {
+    if (out && b->total > 0) {
+        double p99 = hist_percentile_us(b, 99.0);
         fprintf(out, "%ld,%.3f,%.3f,%.3f,%.3f,%llu\n",
                 b->sec,
                 hist_percentile_us(b, 50.0),
                 hist_percentile_us(b, 95.0),
-                hist_percentile_us(b, 99.0),
+                p99,
                 hist_percentile_us(b, 99.9),
                 b->total);
+        write_live_p99(live_p99_path, b->sec, p99);
+    }
     b->sec = -1;
     b->total = 0;
     memset(b->bins, 0, sizeof(b->bins));
 }
 
 /* Slot for sec, evicting the oldest bucket if the table is full. */
-static HistBucket *hist_slot(HistBucket *tab, long sec, FILE *out) {
+static HistBucket *hist_slot(HistBucket *tab, long sec, FILE *out,
+                             const char *live_p99_path) {
     HistBucket *free_slot = NULL, *oldest = &tab[0];
     for (int i = 0; i < HIST_PENDING; i++) {
         if (tab[i].sec == sec) return &tab[i];
         if (tab[i].sec < 0) { if (!free_slot) free_slot = &tab[i]; }
         else if (oldest->sec < 0 || tab[i].sec < oldest->sec) oldest = &tab[i];
     }
-    if (!free_slot) { hist_flush(out, oldest); free_slot = oldest; }
+    if (!free_slot) { hist_flush(out, oldest, live_p99_path); free_slot = oldest; }
     free_slot->sec = sec;
     return free_slot;
 }
 
 /* Emit every bucket older than cutoff, oldest first. */
-static void hist_flush_before(FILE *out, HistBucket *tab, long cutoff) {
+static void hist_flush_before(FILE *out, HistBucket *tab, long cutoff,
+                              const char *live_p99_path) {
     for (;;) {
         HistBucket *oldest = NULL;
         for (int i = 0; i < HIST_PENDING; i++)
@@ -1162,7 +1235,7 @@ static void hist_flush_before(FILE *out, HistBucket *tab, long cutoff) {
                 (!oldest || tab[i].sec < oldest->sec))
                 oldest = &tab[i];
         if (!oldest) return;
-        hist_flush(out, oldest);
+        hist_flush(out, oldest, live_p99_path);
     }
 }
 
@@ -1171,7 +1244,8 @@ static void hist_flush_before(FILE *out, HistBucket *tab, long cutoff) {
  * the histogram for that interval only, so bins from every job's log can be
  * summed per second to get one true p99 for the client.
  */
-static void hist_parse_line(char *line, HistBucket *tab, FILE *out) {
+static void hist_parse_line(char *line, HistBucket *tab, FILE *out,
+                            const char *live_p99_path) {
     char *save = NULL;
     char *tok = strtok_r(line, ",", &save);
     if (!tok) return;
@@ -1180,7 +1254,7 @@ static void hist_parse_line(char *line, HistBucket *tab, FILE *out) {
     if (!strtok_r(NULL, ",", &save)) return;   /* direction */
     if (!strtok_r(NULL, ",", &save)) return;   /* block size */
 
-    HistBucket *b = hist_slot(tab, t_ms / 1000, out);
+    HistBucket *b = hist_slot(tab, t_ms / 1000, out, live_p99_path);
     unsigned int i = 0;
     while ((tok = strtok_r(NULL, ",", &save)) != NULL) {
         unsigned long long c = strtoull(tok, NULL, 10);
@@ -1194,11 +1268,14 @@ static void run_clat_aggregator(const char *mode, const char *client) {
     signal(SIGTERM, sampler_sig);
     signal(SIGINT,  sampler_sig);
 
-    char clat_dir[MAX_CMD], ts_dir[MAX_CMD], out_path[MAX_CMD];
+    char clat_dir[MAX_CMD], ts_dir[MAX_CMD], out_path[MAX_CMD], live_path[MAX_CMD];
     ensure_subdir(opt.output_dir, "clat", clat_dir, sizeof(clat_dir));
     ensure_subdir(opt.output_dir, "timeseries", ts_dir, sizeof(ts_dir));
     snprintf(out_path, sizeof(out_path), "%s/%s_latency_%s.csv",
              ts_dir, client, mode);
+    /* Tiny one-line file Senpai reads each tick: wall_time,p99 */
+    snprintf(live_path, sizeof(live_path), "%s/%s_p99.live", ts_dir, client);
+    const char *live_p99 = !strcmp(client, "client1_steady") ? live_path : NULL;
 
     FILE *out = fopen(out_path, "w");
     if (!out) { _exit(1); }
@@ -1243,20 +1320,20 @@ static void run_clat_aggregator(const char *mode, const char *client) {
                     /* skip a record truncated by fio's in-progress write */
                     if (!strchr(line, '\n')) break;
                     offsets[i] = ftell(fp);
-                    hist_parse_line(line, pending, out);
+                    hist_parse_line(line, pending, out, live_p99);
                 }
             }
             fclose(fp);
         }
 
         /* a second is complete once fio has had time to write its record */
-        hist_flush_before(out, pending, (long)time(NULL) - 2);
+        hist_flush_before(out, pending, (long)time(NULL) - 2, live_p99);
         fflush(out);
 
         sleep(SAMPLE_INTERVAL_S);
     }
 
-    hist_flush_before(out, pending, LONG_MAX);
+    hist_flush_before(out, pending, LONG_MAX, live_p99);
     fclose(out);
     _exit(0);
 }
@@ -1326,8 +1403,14 @@ static void stop_senpai_watcher(pid_t pid) {
 }
 
 /* ------------------------------------------------------------------ *
- * Optional senpai.py driver (sizes tenant cgroup via memory.high)
+ * Optional senpai.py driver
+ *   Client2 (senpai_client): memory.high from PSI
+ *   Client1 (senpai_victim): memory.low from parent pressure + live nr_cache + p99
+ * Started only after phase 0 so Client1 warmup is undisturbed.
  * ------------------------------------------------------------------ */
+
+/* must match senpai.py --parent-util-threshold default */
+#define SENPAI_PARENT_UTIL_THRESHOLD 0.90
 
 static long parse_byte_size(const char *s) {
     if (!s || !*s) return 0;
@@ -1342,10 +1425,14 @@ static long parse_byte_size(const char *s) {
     }
 }
 
-static pid_t start_senpai(const char *cgroup_name, const char *mode) {
+static pid_t start_senpai(const char *c2_cgroup_name,
+                          const char *c1_cgroup_name,
+                          const char *c2_target_file,
+                          const char *c1_target_file,
+                          const char *mode) {
     if (!is_linux() || !opt.use_senpai)
         return -1;
-    if (!cgroup_name || !*cgroup_name) {
+    if (!c2_cgroup_name || !*c2_cgroup_name) {
         INFO("warning: --senpai needs --cgroup-config with [%s]", opt.senpai_client);
         return -1;
     }
@@ -1356,20 +1443,82 @@ static pid_t start_senpai(const char *cgroup_name, const char *mode) {
     }
 
     char log_dir[MAX_CMD], log_path[MAX_CMD], cg_path[MAX_CMD], cmd[MAX_CMD];
+    char victim_path[MAX_CMD] = "";
+    char parent_path[MAX_CMD] = "";
+    char p99_live[MAX_CMD] = "";
+    char c1_cache_live[MAX_CMD] = "", c2_cache_live[MAX_CMD] = "";
+    char ts_dir[MAX_CMD], controller_csv[MAX_CMD];
     ensure_subdir(opt.output_dir, "senpai", log_dir, sizeof(log_dir));
     snprintf(log_path, sizeof(log_path), "%s/senpai_%s_%s.log",
              log_dir, opt.senpai_client, mode);
-    snprintf(cg_path, sizeof(cg_path), "%s/%s", CGROUP_ROOT, cgroup_name);
+    /* Senpai's controller CSV file to track the controller's decisions. */
+    snprintf(controller_csv, sizeof(controller_csv), "%s/controller_%s.csv",
+             log_dir, mode);
+    snprintf(cg_path, sizeof(cg_path), "%s/%s", CGROUP_ROOT, c2_cgroup_name);
+    snprintf(ts_dir, sizeof(ts_dir), "%s/timeseries", opt.output_dir);
 
-    snprintf(cmd, sizeof(cmd),
+    if (c1_cgroup_name && *c1_cgroup_name) {
+        if (!c1_target_file || !*c1_target_file ||
+            !c2_target_file || !*c2_target_file) {
+            INFO("warning: --senpai fairness control needs target files for [%s] and [%s]",
+                 opt.senpai_victim, opt.senpai_client);
+            return -1;
+        }
+        if (!opt.use_timeseries)
+            INFO("warning: --no-timeseries disables the nr_cache feeds senpai needs");
+        snprintf(victim_path, sizeof(victim_path), "%s/%s",
+                 CGROUP_ROOT, c1_cgroup_name);
+        snprintf(p99_live, sizeof(p99_live), "%s/%s_p99.live",
+                 ts_dir, opt.senpai_victim);
+        live_nr_cache_path(c1_cache_live, sizeof(c1_cache_live), ts_dir, opt.senpai_victim);
+        live_nr_cache_path(c2_cache_live, sizeof(c2_cache_live), ts_dir, opt.senpai_client);
+        /* Parent of clients/client1_steady is clients (shared pool). */
+        snprintf(parent_path, sizeof(parent_path), "%s", victim_path);
+        char *slash = strrchr(parent_path, '/');
+        if (slash && slash != parent_path) *slash = '\0';
+        else parent_path[0] = '\0';
+    }
+
+    /* Build command: Client2 high (PSI) + optional Client1 low (p99). */
+    int n = snprintf(cmd, sizeof(cmd),
              "exec python3 '%s' '%s' --min-size %ld --max-size %ld "
-             "--interval %d --pressure %d >> '%s' 2>&1",
+             "--interval %d --pressure %d",
              opt.senpai_script, cg_path,
              opt.senpai_min_size, opt.senpai_max_size,
-             opt.senpai_interval, opt.senpai_pressure, log_path);
+             opt.senpai_interval, opt.senpai_pressure);
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        INFO("warning: senpai command truncated");
+        return -1;
+    }
+    if (victim_path[0]) {
+        n += snprintf(cmd + n, sizeof(cmd) - (size_t)n,
+             " --victim-cgpath '%s' --victim-p99 '%s'"
+             " --victim-nr-cache '%s' --noisy-nr-cache '%s'"
+             " --victim-file '%s' --noisy-file '%s'"
+             " --parent-cgpath '%s' --parent-util-threshold %.3f"
+             " --p99-target %.3f --low-min-size %ld --low-max-size %ld"
+             " --controller-csv '%s'",
+             victim_path, p99_live, c1_cache_live, c2_cache_live,
+             c1_target_file, c2_target_file,
+             parent_path[0] ? parent_path : "",
+             SENPAI_PARENT_UTIL_THRESHOLD,
+             opt.senpai_p99_target,
+             opt.senpai_low_min_size, opt.senpai_low_max_size,
+             controller_csv);
+        if (n < 0 || (size_t)n >= sizeof(cmd)) {
+            INFO("warning: senpai command truncated");
+            return -1;
+        }
+    }
+    n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " >> '%s' 2>&1", log_path);
+    if (n < 0 || (size_t)n >= sizeof(cmd)) {
+        INFO("warning: senpai command truncated");
+        return -1;
+    }
 
     pid_t pid = fork();
     if (pid == 0) {
+        /* child: execute the senpai command */
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -1382,13 +1531,17 @@ static pid_t start_senpai(const char *cgroup_name, const char *mode) {
         snprintf(marker, sizeof(marker), "%s/.enabled", log_dir);
         FILE *mf = fopen(marker, "w");
         if (mf) {
-            fprintf(mf, "client=%s\nmode=%s\ncgroup=%s\n",
-                    opt.senpai_client, mode, cg_path);
+            fprintf(mf, "client2=%s\nclient1=%s\nmode=%s\nc2_cgroup=%s\nc1_cgroup=%s\n"
+                        "p99_target_us=%.3f\narmed_after=phase_0\n",
+                    opt.senpai_client, opt.senpai_victim, mode,
+                    cg_path, victim_path[0] ? victim_path : "",
+                    opt.senpai_p99_target);
             fclose(mf);
         }
     }
-    INFO("senpai on %s -> %s", cg_path, log_path);
-    sleep(1); /* let senpai reset memory.high before fio starts */
+    INFO("senpai armed after phase 0: Client2 high=%s Client1 low=%s -> %s",
+         cg_path, victim_path[0] ? victim_path : "(none)", log_path);
+    sleep(1); /* let senpai reset knobs before the next phase */
     return pid;
 }
 
@@ -1877,10 +2030,12 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
     pid_t senpai_watch = start_senpai_watcher(
         g2 ? g2->cgroup_name : NULL, mode_str);
 
-    const CgroupConfig *senpai_cg = cgset
+    /* Senpai is armed only after phase 0 (Client1 warmup) — see phase loop. */
+    const CgroupConfig *senpai_c2 = cgset
         ? cgroup_for_client(cgset, opt.senpai_client) : NULL;
-    pid_t senpai_pid = start_senpai(
-        senpai_cg ? senpai_cg->cgroup_name : NULL, mode_str);
+    const CgroupConfig *senpai_c1 = cgset
+        ? cgroup_for_client(cgset, opt.senpai_victim) : NULL;
+    pid_t senpai_pid = -1;
 
     /* run-start absolute refault per client; cgroups were just recreated so this
      * is ~0. Used to report cumulative "total refaults per phase" (not just the
@@ -1961,6 +2116,23 @@ static void run_clients(Config *cfg, const CgroupSet *cgset,
                            tgt_file[i], prev_resident[i], NULL,
                            prev_nr_cache[i], NULL);
         }
+
+        /* Arm Senpai only after Client1 warmup (phase 0) finishes. */
+        if (ph == 0 && opt.use_senpai && senpai_pid < 0) {
+            INFO("phase 0 complete — starting senpai "
+                 "(Client2 memory.high from PSI, Client1 memory.low from p99)");
+            char c2_file[MAX_STR] = "", c1_file[MAX_STR] = "";
+            ClientConfig *c2cfg = find_client(cfg, opt.senpai_client);
+            ClientConfig *c1cfg = find_client(cfg, opt.senpai_victim);
+            /* Get the target-file path for the client */
+            if (c2cfg) test_file_for(c2cfg, c2_file, sizeof(c2_file));
+            if (c1cfg) test_file_for(c1cfg, c1_file, sizeof(c1_file));
+            /* Start Senpai */
+            senpai_pid = start_senpai(
+                senpai_c2 ? senpai_c2->cgroup_name : NULL,
+                senpai_c1 ? senpai_c1->cgroup_name : NULL,
+                c2_file, c1_file, mode_str);
+        }
     }
 
     stop_iostat(iostat);
@@ -2019,13 +2191,18 @@ static void usage(const char *argv0) {
 "      --clat-log           1 s fio clat histograms for client1+client2 (default on)\n"
 "      --no-clat-log        Disable clat histogram logging (no 1 Hz p99 series)\n"
 "      --no-timeseries      Disable 1 Hz timeseries/ + senpai memory.high watcher\n"
-"      --senpai             Run senpai.py on client2_noisy cgroup in background\n"
+"      --senpai             After phase 0: senpai.py on Client2 memory.high (PSI)\n"
+"                           + Client1 memory.low (p99; default target 3 us)\n"
 "      --senpai-script PATH Path to senpai.py (default: ./senpai.py)\n"
-"      --senpai-client NAME Tenant section to size (default: client2_noisy)\n"
-"      --senpai-min-size N  senpai --min-size in bytes or with K/M/G suffix\n"
-"      --senpai-max-size N  senpai --max-size (default: 2G)\n"
+"      --senpai-client NAME Client2 section for memory.high (default: client2_noisy)\n"
+"      --senpai-victim NAME Client1 section for memory.low (default: client1_steady)\n"
+"      --senpai-min-size N  Client2 memory.high --min-size (bytes / K/M/G)\n"
+"      --senpai-max-size N  Client2 memory.high --max-size (default: 2G)\n"
 "      --senpai-interval N  senpai probe interval seconds (default: 6)\n"
-"      --senpai-pressure N  senpai stall budget in microseconds (default: 10000)\n"
+"      --senpai-pressure N  Client2 PSI stall budget in µs (default: 10000)\n"
+"      --senpai-p99-target N  Client1 p99 SLO in µs (default: 3.0)\n"
+"      --senpai-low-min N   Client1 memory.low floor (bytes / K/M/G)\n"
+"      --senpai-low-max N   Client1 memory.low ceiling (default: 2G)\n"
 "  -m, --mode MODE          cached | direct | both (default: both)\n"
 "  -o, --output DIR         Results directory (default: benchmark_results)\n"
 "  -v, --verbose            Verbose logging\n"
@@ -2043,7 +2220,8 @@ static void usage(const char *argv0) {
 "      client1_steady_latency_<mode>.csv / client2_noisy_latency_<mode>.csv — p50–p99.9 + IOPS\n"
 "      client1_steady_<mode>.csv / client2_noisy_<mode>.csv — cgroup memory+PSI+io.stat (rios/wios/rbytes/wbytes)\n"
 "      senpai_memory_high_<mode>.csv — client2 memory.high on every change\n"
-"  * --senpai logs stdout to <output>/senpai/senpai_<client>_<mode>.log\n",
+"  * --senpai starts only after phase 0 (warmup); logs to\n"
+"      <output>/senpai/senpai_<client>_<mode>.log\n",
         argv0);
 }
 
@@ -2075,6 +2253,14 @@ int main(int argc, char **argv) {
             opt.senpai_interval = atoi(argv[++i]);
         else if (!strcmp(a, "--senpai-pressure") && i + 1 < argc)
             opt.senpai_pressure = atoi(argv[++i]);
+        else if (!strcmp(a, "--senpai-victim") && i + 1 < argc)
+            opt.senpai_victim = argv[++i];
+        else if (!strcmp(a, "--senpai-p99-target") && i + 1 < argc)
+            opt.senpai_p99_target = atof(argv[++i]);
+        else if (!strcmp(a, "--senpai-low-min") && i + 1 < argc)
+            opt.senpai_low_min_size = parse_byte_size(argv[++i]);
+        else if (!strcmp(a, "--senpai-low-max") && i + 1 < argc)
+            opt.senpai_low_max_size = parse_byte_size(argv[++i]);
         else if ((!strcmp(a, "-c") || !strcmp(a, "--config")) && i + 1 < argc) opt.config_path = argv[++i];
         else if (!strcmp(a, "--cgroup-config") && i + 1 < argc) opt.cgroup_config_path = argv[++i];
         else if ((!strcmp(a, "-o") || !strcmp(a, "--output")) && i + 1 < argc) opt.output_dir = argv[++i];
