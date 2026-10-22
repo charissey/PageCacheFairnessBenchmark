@@ -5,6 +5,10 @@ performance isolation failures** between co-located tenants — specifically the
 **p99 read-latency spike** a latency-sensitive reader (Tenant A) suffers when a
 noisy neighbor (Tenant B) shares the page cache.
 
+## 🖼️ Poster
+
+For a visual overview of the problem, benchmark, Senpai-based controller, and results, see the [Page-Cache Fairness Under Multi-Tenant Memory Contention poster](https://docs.google.com/presentation/d/1arQ_6M-1S_GMU1uC8SFhAfQ46Eg2nBBoc3mx7sdDDEs/edit?usp=sharing).
+
 ## 🎯 Purpose
 
 The benchmark exists to validate the two-component model of the p99 spike
