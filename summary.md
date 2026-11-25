@@ -51,17 +51,20 @@ penalty beyond what memory sizing alone can fix — the core result.
 | File | Role |
 |---|---|
 | `benchmark.c` | The whole harness: config parsing, fio command building, cgroup setup, run orchestration, telemetry sampling. |
-| `fairness_configs.ini` | Workload definitions: `client1_steady` + `client2_noisy` only. |
+| `fairness_configs.ini` | Two-tenant workloads: `client1_steady` + `client2_noisy`. |
+| `fairness_configs_multi.ini` | Three tenants: `client1_good`, `client2_good` (256M randread), `client3_noisy` (32G sequential read). |
 | `cgroup_shared.ini` | Shared-pool cgroup layout (2G parent cap; both tenants under it). |
-| `cgroup_isolated.ini` | Isolated layout (separate per-tenant cgroups; `memory.low` optional — commented out by default). |
+| `cgroup_shared_multi.ini` | Same 2G parent, three nested tenants. |
+| `cgroup_isolated.ini` | Isolated layout. Each tenant has `memory.max` and `memory.min` set to 1G. |
+| `cgroup_isolated_multi.ini` | Isolated layout for the three-tenant run. |
 | `check_cgroups.sh` | Pre-flight cgroup v2 validation (mirrors harness cgroup setup). |
 | `setup_test_files.sh` | Optional one-time creation of dense size-tagged test files. |
 | `Makefile` | Build + convenience run targets (`-lm` for the clat percentile math). |
 | `benchmark_analysis.py` | Reads a results dir and prints p99, refault deltas, per-phase memory/IO utilization, PSI stalls. |
 | `report_io_utilization.py` | Per-second join: p99, `io.stat` throughput, `io.pressure`, page-cache residency. |
 | `report_latency_timeseries.py` | Per-second join: Client1 p99 vs Client2 `memory.high`, labeled by phase. |
-| `senpai.py` | **Optional** — only needed with `--senpai` (see §14). |
-| `Dockerfile` | Ubuntu image with fio + build deps. |
+| `senpai.py` | Optional. `--senpai` sizes each noisy neighbor's `memory.high` and each good tenant's `memory.low`. |
+| `senpai_high.py` | Optional. `--senpai-high` runs upstream Senpai on Client2 `memory.high`. |
 | `benchmark_results/` | Output (created on first run; `-o` overrides). |
 | `summary.md` | This document. |
 
@@ -97,18 +100,16 @@ top-to-bottom:
      → `psi/<cg>_<mode>.csv`
    - per-tenant 1 Hz timeseries: `memory.current`, `memory.stat` `file`,
      refaults, memory/io PSI totals, and `io.stat` `rios`/`wios`/`rbytes`/
-     `wbytes` (plus `memory.high` for client2)
+     `wbytes`, plus `memory.high` and `memory.low` for every client
      → `timeseries/<client>_<mode>.csv`
    - bpftrace (default): cumulative memstall / iowait entry counts
      → `psi_entries/run_<mode>.csv`
 6. **iostat logger** — `start_iostat()` forks `iostat -dx 1` into
    `iostat/run_<mode>.iostat`.
-6b. **clat aggregators + Senpai watcher** — one forked child per tenant tails
-   fio's `write_hist_log` output in `clat/` (1 s completion-latency histograms,
+6b. **clat aggregators** — one forked child per tenant tails fio's
+   `write_hist_log` output in `clat/` (1 s completion-latency histograms,
    `log_hist_msec=1000`), sums the bins across that phase's jobs, and emits
-   1 Hz p50/p95/p99/p99.9 + IOPS to `timeseries/<client>_latency_<mode>.csv`;
-   a 200 ms watcher logs every client2 `memory.high` change to
-   `timeseries/senpai_memory_high_<mode>.csv`.
+   1 Hz p50/p95/p99/p99.9 + IOPS to `timeseries/<client>_latency_<mode>.csv`.
    Disable with `--no-clat-log` / `--no-timeseries`.
 
    Histograms rather than per-IO samples are deliberate: fio buffers every
@@ -129,8 +130,8 @@ top-to-bottom:
    different `test_file_<size>` scheme. `drop_caches()` flushes the page cache
    before each cached-mode phase (or only before phase 0 with `--drop-once`).
 9. **Run orchestration** — `run_clients()` pre-creates files, starts the
-   sampler + iostat + clat aggregators + `memory.high` watcher (+ bpftrace
-   unless `--no-bpftrace`, + `senpai.py` with `--senpai`), then for each phase:
+   sampler + iostat + clat aggregators (+ bpftrace unless `--no-bpftrace`),
+   then for each phase:
    drops caches, takes a "before" memstat snapshot, forks all clients' fio for
    that phase concurrently (each joining its cgroup via `cgroup.procs`), waits,
    takes an "after" snapshot (computing refault / `rios` / `file` deltas), and
@@ -172,7 +173,7 @@ benchmark_results/
 ├── memstat/<client>_<mode>.csv     # phase, when, refault/memory.current/pgfault/rios/file + deltas
 ├── clat/                           # fio write_hist_log 1 s histograms + generated .fio jobs
 ├── timeseries/                     # 1 Hz latency + cgroup/io.stat CSVs (see §14)
-├── senpai/senpai_<client>_<mode>.log  # only with --senpai
+├── senpai/senpai_<client>_<mode>.log  # --senpai or --senpai-high
 └── dirty/
     ├── vmstat_<mode>.csv           # ts, nr_dirty, nr_writeback, pgpgin, pgscan_kswapd
     └── <cg>_<mode>_dirty.csv       # ts, file_dirty, file_writeback
@@ -290,9 +291,8 @@ self-throttled.
 sudo ./benchmark --cgroup-config cgroup_isolated.ini -m cached -o results/case2 dual
 ```
 *Isolates:* whether separate per-tenant cgroups keep A's p99 ≈ baseline when
-both run together. Uncomment `memory.low = 1G` under `[client1_steady]` in
-`cgroup_isolated.ini` to test `memory.low` protection. *Expect:* p99 stays near
-baseline with isolation.
+both run together. The checked-in file sets `memory.max` and `memory.min` to
+1G for each tenant. *Expect:* p99 stays near baseline with that protection.
 
 ### Step 3 — Concurrent, NO memory limits (raw interference)
 
@@ -358,11 +358,12 @@ read vs write B; plot B intensity (X) vs A p99 (Y).
 ## 9. Command-line reference
 
 ```
-./benchmark [options] <workload | dual | all>
+./benchmark [options] <workload | dual | multi | all>
 
   <workload>   Run a single [section] from the config (baseline/characterization)
   dual         Run client1_steady (A) + client2_noisy (B) concurrently (primary)
-  all          Run every [section] in the config
+  multi        Run every [section] in the config concurrently
+  all          Run every [section], one at a time
 
   -c, --config PATH        Workload ini            (default: fairness_configs.ini)
       --cgroup-config PATH  cgroup layout ini (enables cgroup setup)
@@ -372,10 +373,14 @@ read vs write B; plot B intensity (X) vs A p99 (Y).
       --drop-once          Drop caches before phase 0 only (cache persists after)
       --clat-log           1 s fio clat histograms for client1+client2 (default on)
       --no-clat-log        Disable clat histogram logs (no per-second p99 series)
-      --no-timeseries      Disable timeseries/ CSVs + memory.high watcher
-      --senpai             Run senpai.py on a tenant cgroup (see §14)
-      --senpai-script PATH Path to senpai.py       (default: ./senpai.py)
-      --senpai-client NAME Tenant to size          (default: client2_noisy)
+      --no-timeseries      Disable timeseries/ CSVs
+      --senpai             After phase 0, run senpai.py (fair-share roles, refault memory.low)
+      --senpai-high        After phase 0, run senpai_high.py on Client2 memory.high
+      --senpai-script PATH Script path             (default: ./senpai.py or ./senpai_high.py)
+      --senpai-client NAME Cgroup to enroll        (repeatable; default client2_noisy, else *noisy*)
+      --senpai-victim NAME Cgroup to enroll        (repeatable; default client1_steady, else the rest)
+      --senpai-low-min N   Client1 memory.low floor (--senpai only)
+      --senpai-low-max N   Client1 memory.low ceiling (default: 2G; --senpai only)
       --senpai-min-size N  memory.high floor       (default: 100M)
       --senpai-max-size N  memory.high ceiling     (default: 2G)
       --senpai-interval N  Probe interval seconds  (default: 6)
@@ -397,7 +402,7 @@ the checked-in defaults (`read` + `randread`, Mechanism 1 pairing):
 
 ```ini
 [client1_steady]                       ; Tenant A — the victim
-description = Isolated victim baseline: read 512M once/phase then idle
+description = Victim: 512M randread at 50k IOPS for 60s on every phase
 file_size = 512M                       ; ~0.25x the 2G cap (fits in cache)
 phase_0_pattern = randread
 phase_0_block_size = 4k
@@ -409,7 +414,7 @@ phase_0_ioengine = libaio
 ; phases 1..3 repeat the same shape (contended window, then recovery)
 
 [client2_noisy]                       ; Tenant B — sequential reader (Mech 1 default)
-description = Isolated aggressor baseline: stream 32G, ramp 1k -> 73k -> 1k
+description = Aggressor: 32G sequential read, 1k -> 73k x4 -> 1k -> 1k
 file_size = 32G                        ; ~16x the cap
 phase_0_pattern = read
 phase_0_block_size = 4k
@@ -461,7 +466,7 @@ a CSV, and print the full table):
   (Δ `io_psi_some_total_us`).
 - **`report_latency_timeseries.py`** → `timeseries/per_second_latency_timeseries.csv`
   with `wall_time`, `phase`, `c1_p99_us`, `c2_memory_high_bytes`
-  (forward-filled from the Senpai change log when present).
+  from the 1 Hz client2 timeseries.
 
 `phase` comes from the memstat before/after wall-clock windows; seconds outside
 any phase (drop-caches, spawn, teardown) are labeled `gap`. All cumulative
@@ -472,9 +477,9 @@ counters are reported as **per-second deltas**.
 2. A + B (`randread` / sequential read) → p99 rises from refaults (Mechanism 1).
 3. A + B (`randwrite`) → p99 rises **further** at the same eviction rate
    (Mechanism 2), with elevated `nr_writeback`.
-4. A + B under cgroup `memory.low` (uncomment in `cgroup_isolated.ini`) → partial
-   recovery for read B; **residual** p99 elevation for write B — motivating
-   cross-layer memory↔I/O coordination.
+4. A + B under `cgroup_isolated.ini` (`memory.max` and `memory.min` are 1G) →
+   partial recovery for read B; **residual** p99 elevation for write B —
+   motivating cross-layer memory↔I/O coordination.
 
 ---
 
@@ -499,118 +504,22 @@ counters are reported as **per-second deltas**.
 
 ## 13. Relationship to the repo's own docs
 
-- `README.md` — the usage/thesis spec (what to run, expected outcomes).
-  build corresponds to that plan collapsed into a single `benchmark.c` +
-  `benchmark_analysis.py` rather than the multi-file `src/*.c` layout it
-  sketches; the config keys, workloads, telemetry, and experiment cases match.
-- This file — operational detail: Senpai, the 1 Hz timeseries, and the
+- `README.md` — research spec (what to study and why).
+- `BENCHMARK.md` — how to build and run the harness, workloads, and expected outcomes.
+- The harness is a single `benchmark.c` plus `benchmark_analysis.py`. Config keys, workloads, telemetry, and experiment cases follow that plan.
+- This file — operational detail: the 1 Hz timeseries and the
   per-second report scripts (§14).
 
 ---
 
-## 14. Senpai and 1 Hz timeseries
-
-[Senpai](https://github.com/facebookincubator/senpai) is Facebook's automated
-memory-sizing tool. It drives a cgroup's `memory.high` using PSI until cold
-pages are reclaimed — useful for restricting Tenant B (`client2_noisy`) while
-watching whether Tenant A's latency improves.
+## 14. 1 Hz timeseries
 
 The harness records **1 Hz timeseries** by default (Linux + cgroups): per-tenant
-read latency percentiles, cgroup memory/PSI/`io.stat`, and `memory.high` change
-events when Senpai (or anything else) adjusts client2's limit.
+read latency percentiles and cgroup memory, PSI, and `io.stat`. Client2's
+series also includes a once-a-second `memory.high` sample.
 
-> **Platform:** cgroups, PSI, timeseries, and `--senpai` require **Linux
-> (cgroup v2)** and `sudo`. macOS is build-only.
-
-### senpai.py — do you need it?
-
-**Only if you use `--senpai`.** Without that flag you do not need `senpai.py`;
-run the benchmark normally, or start Senpai manually in a second terminal.
-
-To enable built-in Senpai, place `senpai.py` in the repo root (or pass
-`--senpai-script PATH`). One-time download:
-
-```bash
-curl -O https://raw.githubusercontent.com/facebookincubator/senpai/main/senpai.py
-```
-
-Alternatives: clone [facebookincubator/senpai](https://github.com/facebookincubator/senpai)
-and point `--senpai-script` at the file.
-
-If `--senpai` is set but the script is missing, the benchmark **still runs**;
-you'll see a warning and Senpai won't start.
-
-### Run dual with Senpai in one command
-
-```bash
-make
-mkdir -p results/senpai
-
-sudo ./benchmark -v --drop-once --senpai \
-  --cgroup-config cgroup_shared.ini \
-  -m cached -o results/senpai \
-  dual
-
-./benchmark_analysis.py results/senpai
-./report_latency_timeseries.py results/senpai
-./report_io_utilization.py results/senpai
-```
-
-This starts the benchmark, forks `senpai.py` on **`client2_noisy`**'s cgroup in
-the background, and stops Senpai when the run finishes. No second terminal.
-
-Senpai stdout → `results/senpai/senpai/senpai_client2_noisy_cached.log`.
-
-### Senpai tuning flags
-
-Defaults match a shared 2G pool (`--senpai-max-size 2G`). Override as needed:
-
-```bash
-sudo ./benchmark -v --drop-once --senpai \
-  --senpai-script ./senpai.py \
-  --senpai-client client2_noisy \
-  --senpai-min-size 768M \
-  --senpai-max-size 2G \
-  --senpai-interval 6 \
-  --senpai-pressure 10000 \
-  --cgroup-config cgroup_shared.ini \
-  -m cached -o results/senpai \
-  dual
-```
-
-| Flag | Default | Meaning |
-|------|---------|---------|
-| `--senpai` | off | Enable background Senpai on a tenant cgroup |
-| `--senpai-script` | `./senpai.py` | Path to senpai.py |
-| `--senpai-client` | `client2_noisy` | INI section / cgroup tenant to size |
-| `--senpai-min-size` | `100M` | Floor for `memory.high` |
-| `--senpai-max-size` | `2G` | Ceiling (match parent `memory.max`) |
-| `--senpai-interval` | `6` | Seconds between probe/backoff steps |
-| `--senpai-pressure` | `10000` | Allowed memory-stall μs before backoff |
-
-`--senpai` requires `--cgroup-config`.
-
-### Manual Senpai (without `--senpai`)
-
-```bash
-# Terminal 1
-sudo ./benchmark -v --drop-once \
-  --cgroup-config cgroup_shared.ini \
-  -m cached -o results/senpai \
-  dual
-
-# Terminal 2 — after cgroup exists
-until [ -f /sys/fs/cgroup/clients/client2_noisy/memory.pressure ]; do sleep 0.5; done
-sudo python3 senpai.py /sys/fs/cgroup/clients/client2_noisy \
-  --min-size $((100<<20)) --max-size $((2<<30)) \
-  --interval 6 --pressure 10000 \
-  2>&1 | tee results/senpai/senpai_client2.log
-```
-
-The harness still records `memory.high` changes in `timeseries/` even when
-Senpai is started manually.
-
-### 1 Hz timeseries output (`timeseries/`)
+> **Platform:** cgroups, PSI, and timeseries require **Linux (cgroup v2)** and
+> `sudo`. macOS is build-only.
 
 All CSVs use **`wall_time`** (unix seconds) for alignment.
 
@@ -620,7 +529,6 @@ All CSVs use **`wall_time`** (unix seconds) for alignment.
 | `client2_noisy_latency_<mode>.csv` | 1 Hz | same for Tenant B |
 | `client1_steady_<mode>.csv` | 1 Hz | `memory.current`, `file`, `workingset_refault_file`, memory/io PSI, **`rios`/`wios`/`rbytes`/`wbytes`** (cumulative) |
 | `client2_noisy_<mode>.csv` | 1 Hz | same + sampled `memory_high_bytes` |
-| `senpai_memory_high_<mode>.csv` | on change | `memory_high_bytes`, `previous_memory_high_bytes` |
 | `per_second_io_utilization.csv` | derived | `report_io_utilization.py`: phase, p99, Δ`rios`, Δ IO PSI, Δ`rbytes`→MiB/s, `file` MiB |
 | `per_second_latency_timeseries.csv` | derived | `report_latency_timeseries.py`: phase, c1 p99, c2 `memory.high` |
 
@@ -631,9 +539,8 @@ what the report scripts do.
 Raw series (optional):
 
 ```bash
-cat results/senpai/timeseries/client1_steady_latency_cached.csv
-cat results/senpai/timeseries/client2_noisy_latency_cached.csv
-cat results/senpai/timeseries/senpai_memory_high_cached.csv
+cat results/cached_dual/timeseries/client1_steady_latency_cached.csv
+cat results/cached_dual/timeseries/client2_noisy_latency_cached.csv
 ```
 
 Raw 1 s clat histograms land in `clat/` (small; see 6b for why these replaced
@@ -641,17 +548,57 @@ per-IO sample logs).
 
 Disable recording if needed:
 
-- `--no-timeseries` — skip all `timeseries/` CSVs and the `memory.high` watcher
+- `--no-timeseries` — skip all `timeseries/` CSVs
 - `--no-clat-log` — skip client1/client2 fio clat histogram logs (no per-second latency series)
 
-### Interpreting Senpai runs
+### Reading the series
 
-- **Stable `limit=` in the senpai log** under load ≈ B's working set at that
-  pressure target — not proof that A is fully protected.
-- Senpai only adjusts **`memory.high`** from **memory** PSI; it does not size
-  for **I/O** queueing or dirty writeback (Mechanism 2 can still hurt A's p99).
 - Compare A's phase-1 p99 / refaults against an unrestricted `dual` baseline in
   another `-o` directory.
 - In the per-second table, watch for A's `c1_file_mib` falling while B's
   `c2_mibps` is high — that is eviction in progress, usually just before
   `c1_p99_us` degrades.
+
+### Fairness Senpai (`--senpai`)
+
+`--senpai` forks `senpai.py` after phase 0. Each tick classifies every enrolled
+cgroup by fair share. `memory.low` follows refaults, and `memory.high` shares
+the capacity left after victim usage. On `dual` the enrolled cgroups are still
+`client2_noisy` and `client1_steady`; on `multi` they are every section. Stdout
+is `senpai/senpai_<noisy>_<mode>.log`; per-tick decisions are
+`senpai/controller_<mode>.csv` (one row per tenant).
+
+```bash
+sudo ./benchmark -v --drop-once --senpai \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai dual
+```
+
+### Three tenants (`multi`)
+
+`fairness_configs_multi.ini` runs two 256 MiB good tenants and one 32 GiB noisy
+neighbor together. Their combined hot set is 512 MiB, the same footprint as
+`client1_steady`. `client3_noisy` reads `test_file_client2_noisy_32G`.
+`--senpai` protects `client1_good` and `client2_good`
+separately and sizes `client3_noisy`'s `memory.high`.
+
+```bash
+sudo ./benchmark -v --drop-once --senpai \
+  -c fairness_configs_multi.ini \
+  --cgroup-config cgroup_shared_multi.ini \
+  -m cached -o results/senpai_multi multi
+```
+
+### Upstream Senpai (`--senpai-high`)
+
+`--senpai-high` forks `senpai_high.py` after phase 0 and sizes one noisy
+neighbor's `memory.high` from memory PSI (`client2_noisy` on `dual`). It does
+not set `memory.low`. The
+process is stopped when the run finishes. Stdout is
+`senpai/senpai_<client>_<mode>.log`.
+
+```bash
+sudo ./benchmark -v --drop-once --senpai-high \
+  --cgroup-config cgroup_shared.ini \
+  -m cached -o results/senpai_high dual
+```
