@@ -9,6 +9,13 @@ test_file_*
 benchmark_results/
 results/
 
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
 # CLion / IDE scaffolding (not part of the benchmark)
 .idea/
 cmake-build-*/

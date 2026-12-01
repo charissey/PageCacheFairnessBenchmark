@@ -7,7 +7,10 @@
 #
 # Upstream facebookincubator/senpai (memory.high only). Unmodified copy of:
 #   https://raw.githubusercontent.com/facebookincubator/senpai/main/senpai.py
-# The page-cache fairness fork with memory.low / victim-p99 control is senpai.py.
+#
+# Use with the harness via --senpai-high. The separate fairness controller
+# (dynamic victim / bursty roles, memory.low + memory.high) is senpai.py —
+# original to this repo, not a derivative of this file.
 
 import argparse
 import datetime
